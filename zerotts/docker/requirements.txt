@@ -7,5 +7,8 @@ zerotts==0.1.2
 numpy
 soundfile
 scipy
-onnxruntime
+# Ghim: từ ~1.24 onnxruntime chặn external data (.data) nằm ngoài thư mục model,
+# mà cache HF để file thật trong blobs/ và chỉ symlink vào snapshots/ -> load lỗi
+# "External data path escapes model directory". 1.22.1 đã kiểm tra chạy được.
+onnxruntime==1.22.1
 tokenizers
