@@ -2,10 +2,22 @@
 google-tts/
 
 # Scratch của test harness.
-zerotts/test/_h.txt
-zerotts/test/_b.bin
-zerotts/test/_req.json
+extensions/zerotts/test/_h.txt
+extensions/zerotts/test/_b.bin
+extensions/zerotts/test/_req.json
 
 __pycache__/
 tts_phone.log
 *.log
+
+# Android (Gradle / Android Studio).
+android/.gradle/
+android/**/build/
+android/local.properties
+android/.idea/
+android/captures/
+*.iml
+*.apk
+*.aab
+*.keystore
+*.jks

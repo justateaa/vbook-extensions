@@ -1,6 +1,11 @@
+# Tên project cố định: không phụ thuộc tên thư mục, để volume/container giữ
+# nguyên dù chạy compose từ đâu.
+name: zerotts
+
 services:
   zerotts:
     build: .
+    image: zerotts-backend
     container_name: zerotts
     restart: unless-stopped
     ports:

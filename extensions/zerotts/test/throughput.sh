@@ -10,7 +10,7 @@
 #
 #   sh test/throughput.sh "1x4 2x2 3x2 4x2"
 set -e
-cd "$(dirname "$0")/../docker"
+cd "$(dirname "$0")/../../../backend"
 COMBOS="${1:-1x4 2x2 3x2 4x2}"
 TEXT='Trời vừa hửng sáng, hắn đã thu xếp hành lý rồi lặng lẽ rời khỏi thôn, không từ biệt một ai.'
 printf '%s' "{\"text\":\"$TEXT\",\"voice\":\"giahuy\"}" > /tmp/tp_req.json

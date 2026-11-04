@@ -5,7 +5,7 @@ vBook nạp repo qua file index ở root: metadata + data[], mỗi mục trỏ t
 plugin.zip. Bên trong zip phải phẳng — plugin.json, icon.png, src/ nằm ngay gốc,
 không bọc thêm thư mục.
 
-Chạy: python build.py
+Chạy từ bất kỳ đâu: python scripts/build.py
 """
 from __future__ import annotations
 
@@ -13,20 +13,21 @@ import json
 import zipfile
 from pathlib import Path
 
-ROOT = Path(__file__).parent
+ROOT = Path(__file__).resolve().parent.parent
+EXT_DIR = ROOT / "extensions"
 RAW = "https://raw.githubusercontent.com/justateaa/vbook-extensions/main"
 
 # Thư mục extension sẽ được publish. google-tts cố tình không có ở đây:
 # tác giả là vBook, không phải của repo này.
 EXTENSIONS = ["zerotts"]
 
-# docker/ và test/ là đồ nghề phát triển, app không cần -> không nhét vào zip.
+# test/ là đồ nghề phát triển, app không cần -> không nhét vào zip.
 PACK_DIRS = ["src"]
 PACK_FILES = ["plugin.json", "icon.png"]
 
 
 def build_zip(ext: str) -> dict:
-    src = ROOT / ext
+    src = EXT_DIR / ext
     meta = json.loads((src / "plugin.json").read_text(encoding="utf-8"))["metadata"]
 
     # EXT_VERSION nhúng trong tts.js phải khớp metadata.version, không thì backend
@@ -52,15 +53,15 @@ def build_zip(ext: str) -> dict:
                     z.write(f, str(f.relative_to(src)).replace("\\", "/"))
 
     with zipfile.ZipFile(out) as z:
-        print(f"{ext}/plugin.zip  {out.stat().st_size} bytes  {z.namelist()}")
+        print(f"extensions/{ext}/plugin.zip  {out.stat().st_size} bytes  {z.namelist()}")
 
     return {
         "name": ext,
         "author": meta["author"],
-        "path": f"{RAW}/{ext}/plugin.zip",
+        "path": f"{RAW}/extensions/{ext}/plugin.zip",
         "version": meta["version"],
         "source": meta["source"],
-        "icon": f"{RAW}/{ext}/icon.png",
+        "icon": f"{RAW}/extensions/{ext}/icon.png",
         "description": meta["description"],
         "type": meta["type"],
         "locale": meta.get("locale", "vi"),
