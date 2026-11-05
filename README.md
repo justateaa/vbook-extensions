@@ -36,7 +36,7 @@ dụng nằm trong `extensions/zerotts/src/tts.js`. Chi tiết trong [`extension
 plugin.json          # index vBook đọc — phải nằm ở root, do scripts/build.py sinh
 backend/             # Gradio + ZeroTTS trong Docker, dùng chung cho mọi client
 extensions/zerotts/  # extension TTS cho vBook (src/, test/, plugin.zip)
-android/             # (dự kiến) app Android phát TTS từ backend
+android/             # app Android phát TTS từ backend (xem android/README.md, chưa build thử)
 docs/                # ghi chép điều tra, chứng cứ logcat
 scripts/build.py     # đóng gói extension + dựng index
 ```

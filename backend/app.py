@@ -467,6 +467,59 @@ if __name__ == "__main__":
 
     fastapi_app = FastAPI()
 
+    # Nhật ký chẩn đoán từ app Android (android/.../Diag.kt). Mỗi sự kiện in ra
+    # stdout (`docker logs zerotts | grep DIAG`) và nối vào file trên volume để
+    # sống qua restart. Không bao giờ ném lỗi ra client: log hỏng không được
+    # làm app đọc truyện hỏng theo.
+    from fastapi import Request
+    from fastapi.responses import PlainTextResponse
+
+    _DIAG_FILE = os.path.join(os.environ.get("HF_HOME", "/tmp"), "diag.log")
+    _DIAG_MAX_BYTES = 5 * 1024 * 1024
+
+    @fastapi_app.post("/diag")
+    async def _diag_post(request: Request):
+        try:
+            raw = await request.body()
+            if len(raw) > 512 * 1024:
+                return {"ok": False, "error": "quá lớn"}
+            import json as _json
+
+            data = _json.loads(raw)
+            head = (
+                f"sid={str(data.get('session', '?'))[:12]} "
+                f"dev={str(data.get('device', '?'))[:40]!r} "
+                f"sdk={data.get('sdk', '?')} app={data.get('app', '?')}"
+            )
+            lines = []
+            for ev in (data.get("events") or [])[:2000]:
+                ts = time.strftime("%H:%M:%S", time.localtime(float(ev.get("t", 0)) / 1000))
+                msg = str(ev.get("msg", "")).replace("\n", "\n    ")
+                lines.append(f"[DIAG {head}] {ts} {ev.get('lvl', '?')} {ev.get('tag', '?')}: {msg}")
+            for line in lines:
+                print(line, flush=True)
+            if lines:
+                try:
+                    if os.path.exists(_DIAG_FILE) and os.path.getsize(_DIAG_FILE) > _DIAG_MAX_BYTES:
+                        os.replace(_DIAG_FILE, _DIAG_FILE + ".old")
+                    with open(_DIAG_FILE, "a", encoding="utf-8") as f:
+                        f.write("\n".join(lines) + "\n")
+                except OSError as e:
+                    print(f"[DIAG] không ghi được file: {e}", flush=True)
+            return {"ok": True, "received": len(lines)}
+        except Exception as e:  # noqa: BLE001
+            print(f"[DIAG] body lỗi: {e!r}", flush=True)
+            return {"ok": False}
+
+    @fastapi_app.get("/diag", response_class=PlainTextResponse)
+    async def _diag_get(n: int = 300):
+        """200 dòng log gần nhất, mở bằng trình duyệt cho tiện."""
+        try:
+            with open(_DIAG_FILE, encoding="utf-8") as f:
+                return "".join(f.readlines()[-max(1, min(n, 5000)):])
+        except OSError:
+            return "(chưa có log nào)"
+
     @fastapi_app.middleware("http")
     async def _log_http(request, call_next):
         t0 = time.time()
@@ -481,11 +534,53 @@ if __name__ == "__main__":
         )
         return response
 
+    # Gradio chỉ nạp app.api_info khi có ai GET "/" hoặc "/gradio_api/info".
+    # demo.launch() tự làm việc đó lúc khởi động, mount_gradio_app thì không.
+    # Thiếu nó, POST /gradio_api/call/v2/<api> ném TypeError -> HTTP 500 cho tới
+    # khi có người mở Web UI. App Android và extension vBook chỉ gọi v2, nên sau
+    # mỗi lần container restart là mất tiếng. Gọi đúng route /info (không tự dựng
+    # api_info) để trang "Use via API" vẫn đủ code snippet. Kiểm tra mỗi request
+    # chứ không dùng cờ một lần, để tự lành nếu Gradio xoá cache.
+    import asyncio
+
+    import httpx
+    from starlette.routing import Mount
+
+    _gradio = {}
+    _api_info_lock = asyncio.Lock()
+
+    @fastapi_app.middleware("http")
+    async def _ensure_api_info(request, call_next):
+        g = _gradio.get("app")
+        if (
+            g is not None
+            and "/gradio_api/call/v2/" in request.url.path
+            and getattr(g, "api_info", "") is None
+        ):
+            async with _api_info_lock:
+                if g.api_info is None:
+                    try:
+                        async with httpx.AsyncClient(
+                            transport=httpx.ASGITransport(app=g),
+                            base_url=str(request.base_url).rstrip("/"),
+                        ) as c:
+                            r = await c.get("/gradio_api/info")
+                        print(f"[HTTP] nạp api_info cho v2 -> {r.status_code}", flush=True)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[HTTP] nạp api_info lỗi: {e!r}", flush=True)
+        return await call_next(request)
+
     _queued = demo.queue(default_concurrency_limit=N_CONCURRENCY)
     _kw = {}
     if "css" in inspect.signature(gr.mount_gradio_app).parameters:
         _kw["css"] = CSS
     mounted = gr.mount_gradio_app(fastapi_app, _queued, path="/", **_kw)
+    _gradio["app"] = next(
+        (r.app for r in mounted.routes if isinstance(r, Mount) and hasattr(r.app, "api_info")),
+        None,
+    )
+    if _gradio["app"] is None:
+        print("[HTTP] CẢNH BÁO: không tìm thấy app Gradio đã mount, v2 có thể trả 500", flush=True)
     uvicorn.run(
         mounted,
         host=os.environ.get("GRADIO_SERVER_NAME", "127.0.0.1"),
