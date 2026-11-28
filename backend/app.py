@@ -369,6 +369,10 @@ def _clamp(params: dict, key: str, default, lo, hi, cast=float):
     return max(lo, min(hi, v))
 
 
+# Chỉ các rate chia hết 48 kHz với hệ số nhỏ. Không giới hạn thì rate=1 cho hệ số
+# 48000, bộ lọc của _Decimator thành 3 triệu hệ số: một request là đủ chiếm CPU.
+STREAM_RATES = {48000, 24000, 16000, 12000, 8000}
+
 STREAM_SLOT_WAIT_SEC = float(os.environ.get("ZEROTTS_STREAM_SLOT_WAIT_SEC", "60"))
 
 
@@ -717,8 +721,8 @@ if __name__ == "__main__":
             rate = int(params.get("rate") or MP3_RATE)
         except (TypeError, ValueError):
             rate = -1
-        if rate <= 0 or SAMPLE_RATE % rate:
-            return JSONResponse({"error": f"rate phải chia hết {SAMPLE_RATE}"}, status_code=400)
+        if rate not in STREAM_RATES:
+            return JSONResponse({"error": f"rate phải là một trong {sorted(STREAM_RATES)}"}, status_code=400)
         req_id = f"{time.time():.3f}"
         ua = (request.headers.get("user-agent") or "-")[:60]
         print(f"[STR {req_id}] ext=v{request.headers.get('x-zerotts-ext', '-')} ua={ua!r} len={len(text)}", flush=True)
