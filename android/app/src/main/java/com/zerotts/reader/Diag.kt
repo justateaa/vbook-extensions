@@ -11,6 +11,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -64,6 +65,8 @@ object Diag {
             previous?.uncaughtException(t, ex)
         }
 
+        logPreviousExits(context, sp)
+
         i(
             "app",
             "khởi động v${BuildInfo.VERSION} ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})",
@@ -75,6 +78,55 @@ object Diag {
             }
         }
         scope.launch { delay(1500); if (autoSend) flush(settings.current.baseUrl) }
+    }
+
+    /**
+     * Lý do các tiến trình trước bị kết thúc, theo hệ thống (API 30+). Process chết
+     * khi đang đọc mà không có dòng "App sập" thì chỉ chỗ này mới cho biết là bị
+     * hệ thống/HyperOS giết, thiếu RAM, hay crash native (ngoài bộ bắt crash Java).
+     * Chỉ ghi các lần mới hơn lần đã ghi trước, lưu mốc trong prefs.
+     */
+    private fun logPreviousExits(context: Context, sp: android.content.SharedPreferences) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        try {
+            val am = context.getSystemService(android.app.ActivityManager::class.java)
+            val seen = sp.getLong("lastExitTs", 0L)
+            val exits = am.getHistoricalProcessExitReasons(context.packageName, 0, 10)
+                .filter { it.timestamp > seen }
+            for (x in exits.sortedBy { it.timestamp }) {
+                val msg = "tiến trình trước kết thúc lúc ${java.text.SimpleDateFormat("HH:mm:ss dd/MM", java.util.Locale.ROOT).format(x.timestamp)}: " +
+                    "reason=${exitReasonName(x.reason)} status=${x.status} importance=${x.importance} " +
+                    "pss=${x.pss / 1024}MB rss=${x.rss / 1024}MB process=${x.processName} " +
+                    "desc=${x.description ?: "-"}"
+                if (x.reason == android.app.ApplicationExitInfo.REASON_EXIT_SELF ||
+                    x.reason == android.app.ApplicationExitInfo.REASON_USER_REQUESTED
+                ) i("exit", msg) else w("exit", msg)
+            }
+            exits.maxOfOrNull { it.timestamp }?.let { sp.edit().putLong("lastExitTs", it).apply() }
+        } catch (ex: Throwable) {
+            w("exit", "không đọc được lý do kết thúc tiến trình: ${ex.javaClass.simpleName} ${ex.message}")
+        }
+    }
+
+    private fun exitReasonName(r: Int): String = when (r) {
+        0 -> "UNKNOWN"
+        1 -> "EXIT_SELF"
+        2 -> "SIGNALED"
+        3 -> "LOW_MEMORY"
+        4 -> "CRASH"
+        5 -> "CRASH_NATIVE"
+        6 -> "ANR"
+        7 -> "INITIALIZATION_FAILURE"
+        8 -> "PERMISSION_CHANGE"
+        9 -> "EXCESSIVE_RESOURCE_USAGE"
+        10 -> "USER_REQUESTED"
+        11 -> "USER_STOPPED"
+        12 -> "DEPENDENCY_DIED"
+        13 -> "OTHER"
+        14 -> "FREEZER"
+        15 -> "PACKAGE_STATE_CHANGE"
+        16 -> "PACKAGE_UPDATED"
+        else -> "reason$r"
     }
 
     fun i(tag: String, msg: String) = add("I", tag, msg)
@@ -139,7 +191,12 @@ object Diag {
     }
 
     /** Gửi những gì đang chờ. Trả mô tả kết quả cho nút "Gửi log ngay". */
-    suspend fun flush(baseUrl: String, note: String? = null): String {
+    suspend fun flush(baseUrl: String, note: String? = null): String = withContext(Dispatchers.IO) {
+        flushBlocking(baseUrl, note)
+    }
+
+    /** execute() chặn luồng: chỉ gọi trên IO (nút "Gửi log ngay" gọi từ main). */
+    private fun flushBlocking(baseUrl: String, note: String?): String {
         val batch = ArrayList<JSONObject>()
         synchronized(pending) {
             batch.addAll(pending)
@@ -177,5 +234,12 @@ object Diag {
 }
 
 object BuildInfo {
-    const val VERSION = "0.1.0"
+    /** versionName thật của APK đang chạy (tự tăng mỗi lần build, xem build.gradle.kts). */
+    val VERSION: String by lazy {
+        try {
+            Updater.installedVersion(TtsApp.instance).let { (code, name) -> "$name ($code)" }
+        } catch (_: Exception) {
+            "?"
+        }
+    }
 }

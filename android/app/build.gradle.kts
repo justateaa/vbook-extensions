@@ -1,8 +1,14 @@
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val buildMinute = (System.currentTimeMillis() / 60_000L).toInt()
 
 android {
     namespace = "com.zerotts.reader"
@@ -12,8 +18,10 @@ android {
         applicationId = "com.zerotts.reader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        // Tự tăng theo phút build, để auto update luôn thấy bản mới hơn mà không phải
+        // nhớ sửa số. Phút kể từ 1970 còn vừa Int tới năm ~6000.
+        versionCode = buildMinute
+        versionName = "0.2." + SimpleDateFormat("yyMMdd.HHmm").format(Date(buildMinute * 60_000L))
     }
 
     buildTypes {
@@ -44,4 +52,43 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
     testImplementation("junit:junit:4.13.2")
+}
+
+/**
+ * Build APK rồi đặt vào backend/releases để app trên điện thoại tự cập nhật:
+ *   ./gradlew publishUpdate
+ * Ghi APK trước, latest.json sau: app đọc latest.json mới mà APK còn cũ thì sha256
+ * lệch, nó bỏ qua và thử lại lần sau, không cài nhầm.
+ */
+tasks.register("publishUpdate") {
+    dependsOn("assembleDebug")
+    val apk = layout.buildDirectory.file("outputs/apk/debug/app-debug.apk")
+    val outDir = rootProject.layout.projectDirectory.dir("../backend/releases").asFile
+    val code = buildMinute
+    val name = android.defaultConfig.versionName
+    doLast {
+        val src = apk.get().asFile
+        outDir.mkdirs()
+        val tmp = File(outDir, "zerotts.apk.tmp")
+        src.copyTo(tmp, overwrite = true)
+        val dst = File(outDir, "zerotts.apk")
+        if (!tmp.renameTo(dst)) {
+            dst.delete()
+            check(tmp.renameTo(dst)) { "không đổi tên được $tmp" }
+        }
+        val md = MessageDigest.getInstance("SHA-256")
+        dst.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        val sha = md.digest().joinToString("") { "%02x".format(it) }
+        File(outDir, "latest.json").writeText(
+            """{"versionCode": $code, "versionName": "$name", "size": ${dst.length()}, "sha256": "$sha"}""" + "\n",
+        )
+        println("Đã phát hành $name (versionCode $code), ${dst.length()} byte -> $outDir")
+    }
 }

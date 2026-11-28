@@ -1,6 +1,10 @@
 package com.zerotts.reader
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -18,6 +22,9 @@ import kotlin.coroutines.resumeWithException
 
 class SynthResult(val mp3: ByteArray, val report: String?)
 
+/** Backend chưa có route /stream (bản cũ). */
+class StreamUnsupportedException : IOException("backend chưa hỗ trợ /stream")
+
 /**
  * Gọi đúng 3 bước extension vBook đang dùng (extensions/zerotts/src/tts.js):
  *   1. POST /gradio_api/call/v2/synthesize  -> event_id
@@ -30,17 +37,7 @@ class TtsClient(private val http: OkHttpClient) {
         val root = base.trim().trimEnd('/')
         val tStart = System.currentTimeMillis()
 
-        val json = JSONObject()
-            .put("text", text)
-            .put("voice", s.voice)
-            .put("cfg_scale", s.cfgScale.toDouble())
-            .put("temperature", s.temperature.toDouble())
-            .put("top_k", s.topK)
-            .put("top_p", s.topP.toDouble())
-            .put("repetition_penalty", s.repetitionPenalty.toDouble())
-            .put("eoa_extra_frames", s.tailFrames)
-            .put("normalize_numbers", s.normalizeNumbers)
-            .put("max_chunk_sec", s.maxSegmentSec)
+        val json = params(text, s)
 
         val submit = Request.Builder()
             .url("$root/gradio_api/call/v2/synthesize")
@@ -79,6 +76,90 @@ class TtsClient(private val http: OkHttpClient) {
         )
         SynthResult(bytes, report)
     }
+
+    /**
+     * POST /stream: backend trả PCM s16le mono ở [rate] ngay khi model sinh xong
+     * vài khung đầu, thay vì chờ tổng hợp cả câu như [synthesize]. [onChunk] được
+     * gọi theo từng lần đọc mạng, đúng thứ tự. Trả số mẫu đã nhận.
+     *
+     * Backend cũ chưa có route này thì ném [StreamUnsupportedException] để bên gọi
+     * quay về [synthesize].
+     */
+    suspend fun stream(
+        base: String,
+        text: String,
+        s: TtsSettings,
+        rate: Int,
+        onChunk: suspend (ShortArray) -> Unit,
+    ): Long = withContext(Dispatchers.IO) {
+        val root = base.trim().trimEnd('/')
+        val req = Request.Builder()
+            .url("$root/stream")
+            .header("X-ZeroTTS-Ext", "android-stream")
+            .post(params(text, s).put("rate", rate).toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        val call = http.newCall(req)
+        var total = 0L
+        coroutineScope {
+        // execute()/read() chặn luồng nên không tự thấy coroutine bị huỷ. Một coroutine
+        // canh trên luồng IO khác huỷ call ngay khi bị huỷ, read() ném lỗi và thoát.
+        // (invokeOnCompletion không dùng được: job chỉ "complete" sau khi read() trả về.)
+        val watcher = launch { try { awaitCancellation() } finally { call.cancel() } }
+        try {
+            call.execute().use { r ->
+                if (r.code == 404 || r.code == 405) throw StreamUnsupportedException()
+                if (!r.isSuccessful) throw IOException("stream HTTP ${r.code}: ${r.body?.string().orEmpty().take(200)}")
+                val got = r.header("X-Sample-Rate")?.toIntOrNull()
+                if (got != null && got != rate) throw IOException("backend trả $got Hz, cần $rate Hz")
+                val src = r.body?.source() ?: throw IOException("stream không có body")
+                val buf = ByteArray(16 * 1024)
+                var hasCarry = false // còn dư một byte lẻ từ lần đọc trước
+                var carry = 0
+                while (true) {
+                    ensureActive()
+                    val n = src.read(buf)
+                    if (n < 0) break
+                    var off = 0
+                    val avail = n + if (hasCarry) 1 else 0
+                    val out = ShortArray(avail / 2)
+                    var k = 0
+                    if (hasCarry && n > 0) {
+                        out[k++] = ((carry and 0xff) or (buf[0].toInt() shl 8)).toShort()
+                        off = 1
+                        hasCarry = false
+                    }
+                    while (off + 1 < n) {
+                        out[k++] = ((buf[off].toInt() and 0xff) or (buf[off + 1].toInt() shl 8)).toShort()
+                        off += 2
+                    }
+                    if (off < n) {
+                        carry = buf[off].toInt()
+                        hasCarry = true
+                    }
+                    if (k > 0) {
+                        total += k
+                        onChunk(if (k == out.size) out else out.copyOf(k))
+                    }
+                }
+            }
+        } finally {
+            watcher.cancel()
+        }
+        }
+        total
+    }
+
+    private fun params(text: String, s: TtsSettings): JSONObject = JSONObject()
+        .put("text", text)
+        .put("voice", s.voice)
+        .put("cfg_scale", s.cfgScale.toDouble())
+        .put("temperature", s.temperature.toDouble())
+        .put("top_k", s.topK)
+        .put("top_p", s.topP.toDouble())
+        .put("repetition_penalty", s.repetitionPenalty.toDouble())
+        .put("eoa_extra_frames", s.tailFrames)
+        .put("normalize_numbers", s.normalizeNumbers)
+        .put("max_chunk_sec", s.maxSegmentSec)
 
     /** Gradio SSE: cặp "event:" rồi "data:"; bản ghi cuối mới là kết quả. */
     private fun parseSse(body: String): Pair<String, String?> {

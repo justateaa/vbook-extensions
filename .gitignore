@@ -21,3 +21,6 @@ android/captures/
 *.aab
 *.keystore
 *.jks
+
+# APK và latest.json cho auto update của app Android (sinh bởi gradlew publishUpdate).
+backend/releases/

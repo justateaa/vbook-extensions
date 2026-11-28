@@ -6,14 +6,15 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.net.Uri
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -22,9 +23,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -32,8 +30,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -46,6 +42,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -56,24 +53,26 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import java.util.Locale
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
 
-    private var sharedText by mutableStateOf<String?>(null)
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        consumeShare(intent)
         setContent {
             AppTheme {
                 val permission = rememberLauncherForActivityResult(
@@ -88,20 +87,20 @@ class MainActivity : ComponentActivity() {
                         permission.launch(Manifest.permission.POST_NOTIFICATIONS)
                     }
                 }
-                Root(sharedText = sharedText, onSharedConsumed = { sharedText = null })
+                Root()
             }
         }
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        consumeShare(intent)
+    override fun onResume() {
+        super.onResume()
+        Updater.foreground = true
+        Updater.checkNow(this)
     }
 
-    private fun consumeShare(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
-        }
+    override fun onPause() {
+        Updater.foreground = false
+        super.onPause()
     }
 }
 
@@ -113,174 +112,201 @@ fun AppTheme(content: @Composable () -> Unit) {
     )
 }
 
-private fun startReading(context: Context, text: String, from: Int = 0) {
-    val app = TtsApp.instance
-    app.engine.play(text, app.settings.current, from)
-    ContextCompat.startForegroundService(
-        context,
-        Intent(context, PlaybackService::class.java).setAction(PlaybackService.ACTION_START),
-    )
-}
-
 @Composable
-fun Root(sharedText: String?, onSharedConsumed: () -> Unit) {
+fun Root() {
     val app = TtsApp.instance
     var tab by rememberSaveable { mutableStateOf(0) }
-    var text by rememberSaveable { mutableStateOf("") }
-
-    LaunchedEffect(sharedText) {
-        if (!sharedText.isNullOrEmpty()) {
-            text = sharedText
-            tab = 0
-            onSharedConsumed()
-        }
-    }
 
     Scaffold(
         bottomBar = {
             NavigationBar {
-                NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = {}, label = { Text("Đọc") })
+                NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = {}, label = { Text("Engine") })
                 NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = {}, label = { Text("Cài đặt") })
             }
         },
     ) { inner ->
         Box(Modifier.padding(inner).fillMaxSize()) {
-            if (tab == 0) {
-                ReaderScreen(text = text, onTextChange = { text = it })
-            } else {
-                SettingsScreen(store = app.settings)
-            }
+            if (tab == 0) EngineScreen(store = app.settings) else SettingsScreen(store = app.settings)
         }
     }
 }
 
-// ───────────────────────────── Màn hình đọc ─────────────────────────────
+private val pingClient by lazy {
+    TtsClient(
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build(),
+    )
+}
 
+private suspend fun checkServer(base: String): String = try {
+    pingClient.ping(base)
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    "Không kết nối được: ${e.javaClass.simpleName} ${e.message ?: ""}"
+}
+
+// ───────────────────────────── Màn hình engine ─────────────────────────────
+
+private const val PREVIEW_TEXT = "Xin chào. Đây là giọng đọc ZeroTTS, đang được phát trực tiếp từ máy chủ."
+
+/**
+ * App chủ yếu chạy như engine TTS cho app đọc truyện khác, nên màn chính chỉ để
+ * kiểm tra engine đã được chọn chưa, chọn giọng và nghe thử qua ĐÚNG đường mà
+ * vBook dùng (TextToSpeech của hệ thống -> ZeroTtsService -> /stream).
+ */
 @Composable
-fun ReaderScreen(text: String, onTextChange: (String) -> Unit) {
-    val engine = TtsApp.instance.engine
-    val state by engine.state.collectAsState()
+fun EngineScreen(store: SettingsStore) {
+    val s by store.flow.collectAsState()
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
 
-    val active = state.phase == Phase.PLAYING || state.phase == Phase.PAUSED
+    var ttsReady by remember { mutableStateOf(false) }
+    var previewMsg by remember { mutableStateOf("") }
+    var engine by remember { mutableStateOf<String?>(null) }
+    val tts = remember {
+        // Gắn thẳng vào engine của app này, không qua engine mặc định: nghe thử phải
+        // đi đúng ZeroTtsService dù người dùng chưa chọn nó.
+        lateinit var t: TextToSpeech
+        t = TextToSpeech(context.applicationContext, { status ->
+            ttsReady = status == TextToSpeech.SUCCESS
+            if (ttsReady) {
+                t.language = Locale("vi", "VN")
+                engine = t.defaultEngine
+            } else {
+                previewMsg = "Không khởi động được engine ZeroTTS."
+            }
+        }, context.packageName)
+        t
+    }
+    DisposableEffect(tts) { onDispose { tts.shutdown() } }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        if (!active) {
-            OutlinedTextField(
-                value = text,
-                onValueChange = onTextChange,
-                label = { Text("Văn bản cần đọc") },
-                placeholder = { Text("Dán hoặc gõ chương truyện vào đây") },
-                modifier = Modifier.fillMaxWidth().weight(1f),
-            )
-            Spacer(Modifier.height(8.dp))
-            if (state.message.isNotEmpty()) {
-                Text(
-                    state.message,
-                    color = if (state.phase == Phase.ERROR) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Spacer(Modifier.height(8.dp))
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(
-                    onClick = { clipboard.getText()?.text?.let(onTextChange) },
-                    modifier = Modifier.weight(1f),
-                ) { Text("Dán") }
-                OutlinedButton(
-                    onClick = { onTextChange("") },
-                    enabled = text.isNotEmpty(),
-                    modifier = Modifier.weight(1f),
-                ) { Text("Xoá") }
-                Button(
-                    onClick = { startReading(context, text) },
-                    enabled = text.isNotBlank(),
-                    modifier = Modifier.weight(2f),
-                ) { Text("Đọc") }
-            }
-        } else {
-            StatusLine(state)
-            Spacer(Modifier.height(8.dp))
-
-            val listState = rememberLazyListState()
-            LaunchedEffect(state.current) {
-                if (state.current in state.segments.indices) {
-                    listState.animateScrollToItem(maxOf(0, state.current - 1))
-                }
-            }
-            LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth()) {
-                itemsIndexed(state.segments) { i, seg ->
-                    val isCurrent = i == state.current
-                    val failed = i in state.failed
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .background(
-                                if (isCurrent) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-                            )
-                            .clickable { engine.jumpTo(i) }
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
-                    ) {
-                        Text(
-                            seg,
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (failed) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.onSurface,
-                        )
-                        if (failed) {
-                            Text(
-                                "Câu này lỗi, đã bỏ qua",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                        }
-                    }
-                    HorizontalDivider()
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                FilledTonalButton(onClick = { engine.previous() }, modifier = Modifier.weight(1f)) { Text("Trước") }
-                Button(onClick = { engine.togglePause() }, modifier = Modifier.weight(1.5f)) {
-                    Text(if (state.phase == Phase.PAUSED) "Tiếp tục" else "Tạm dừng")
-                }
-                FilledTonalButton(onClick = { engine.next() }, modifier = Modifier.weight(1f)) { Text("Tiếp") }
-                OutlinedButton(onClick = { engine.stop() }, modifier = Modifier.weight(1f)) { Text("Dừng") }
-            }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        // Quay lại từ màn cài đặt TTS của Android thì đọc lại engine mặc định.
+        val obs = LifecycleEventObserver { _, e ->
+            if (e == Lifecycle.Event.ON_RESUME && ttsReady) engine = tts.defaultEngine
         }
+        lifecycle.addObserver(obs)
+        onDispose { lifecycle.removeObserver(obs) }
+    }
+    val isDefault = engine == context.packageName
+
+    var pingResult by remember { mutableStateOf("") }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        SectionTitle("Engine của hệ thống")
+        if (engine != null) Text(
+            if (isDefault) "ZeroTTS đang là engine mặc định. vBook và các app đọc truyện khác sẽ đọc bằng ZeroTTS."
+            else "ZeroTTS chưa là engine mặc định" + (engine?.let { " (đang dùng $it)" } ?: "") +
+                ". Vào Cài đặt > Chuyển văn bản thành giọng nói > Công cụ ưu tiên, chọn ZeroTTS.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (isDefault) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
+        )
+        OutlinedButton(
+            onClick = {
+                try {
+                    context.startActivity(Intent("com.android.settings.TTS_SETTINGS"))
+                } catch (_: Exception) {
+                    context.startActivity(Intent(android.provider.Settings.ACTION_SETTINGS))
+                }
+            },
+            modifier = Modifier.padding(top = 4.dp),
+        ) { Text("Mở cài đặt giọng nói của Android") }
+
+        SectionTitle("Máy chủ")
+        Text(s.baseUrl, style = MaterialTheme.typography.bodyMedium)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = {
+                pingResult = "Đang kiểm tra..."
+                scope.launch { pingResult = checkServer(s.baseUrl) }
+            }) { Text("Kiểm tra kết nối") }
+            Spacer(Modifier.padding(horizontal = 6.dp))
+            Text(pingResult, style = MaterialTheme.typography.bodySmall)
+        }
+
+        SectionTitle("Giọng đọc")
+        VoicePicker(selected = s.voice) { v -> store.update { it.copy(voice = v) } }
+        Text(
+            "Áp dụng cho mọi app gọi ZeroTTS, trừ khi app đó tự chọn giọng.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+
+        SectionTitle("Nghe thử")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Button(
+                enabled = ttsReady,
+                onClick = {
+                    val t0 = System.currentTimeMillis()
+                    previewMsg = "Đang gọi máy chủ..."
+                    tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(id: String?) {
+                            previewMsg = "Bắt đầu phát sau ${System.currentTimeMillis() - t0} ms."
+                        }
+
+                        override fun onDone(id: String?) {}
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(id: String?) {
+                            previewMsg = "Lỗi khi đọc thử. Kiểm tra địa chỉ máy chủ trong Cài đặt."
+                        }
+
+                        override fun onError(id: String?, code: Int) {
+                            previewMsg = "Lỗi khi đọc thử (mã $code). Kiểm tra địa chỉ máy chủ trong Cài đặt."
+                        }
+                    })
+                    tts.speak(PREVIEW_TEXT, TextToSpeech.QUEUE_FLUSH, null, "preview")
+                },
+            ) { Text("Nghe thử") }
+            Spacer(Modifier.padding(horizontal = 4.dp))
+            TextButton(onClick = { tts.stop() }, enabled = ttsReady) { Text("Dừng") }
+        }
+        if (previewMsg.isNotEmpty()) {
+            Text(previewMsg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+
+        BatteryOptimizationRow()
+
+        UpdateSection()
+        Spacer(Modifier.height(24.dp))
     }
 }
 
 @Composable
-private fun StatusLine(state: PlayerUiState) {
-    val total = state.segments.size
-    val head = buildString {
-        append("Câu ${(state.current + 1).coerceAtLeast(1)}/$total")
-        if (state.phase == Phase.PAUSED) append(" · tạm dừng")
-        else if (state.buffering) append(" · đang đệm, chờ backend...")
+private fun UpdateSection() {
+    val context = LocalContext.current
+    val status by Updater.status.collectAsState()
+    val (code, name) = remember { Updater.installedVersion(context) }
+    var canInstall by remember { mutableStateOf(Updater.canInstall(context)) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        canInstall = Updater.canInstall(context)
+        if (canInstall) Updater.checkNow(context)
     }
-    Column {
-        Text(head, style = MaterialTheme.typography.titleSmall)
-        state.lastRtf?.let { rtf ->
-            val slow = rtf >= 1.0f
-            Text(
-                "RTF backend gần nhất: ${"%.2f".format(rtf)}×" +
-                    if (slow) " — chậm hơn thời gian thực, dễ bị ngắt. Tăng \"Đệm trước\" trong Cài đặt." else "",
-                style = MaterialTheme.typography.bodySmall,
-                color = if (slow) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+
+    SectionTitle("Cập nhật")
+    Text(
+        "Phiên bản $name ($code). App tự kiểm tra bản mới trên máy chủ khi mở app và khi ngừng đọc 90 giây.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodyMedium)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (!canInstall) {
+            OutlinedButton(onClick = {
+                launcher.launch(
+                    Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${context.packageName}"),
+                    ),
+                )
+            }) { Text("Cho phép tự cập nhật") }
+            Spacer(Modifier.padding(horizontal = 4.dp))
         }
-        if (state.message.isNotEmpty()) {
-            Text(
-                state.message,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        TextButton(onClick = { Updater.checkNow(context, force = true) }) { Text("Kiểm tra ngay") }
     }
 }
 
@@ -289,7 +315,6 @@ private fun StatusLine(state: PlayerUiState) {
 @Composable
 fun SettingsScreen(store: SettingsStore) {
     val s by store.flow.collectAsState()
-    val engine = TtsApp.instance.engine
     val scope = rememberCoroutineScope()
     var pingResult by remember { mutableStateOf("") }
 
@@ -309,25 +334,15 @@ fun SettingsScreen(store: SettingsStore) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedButton(onClick = {
                 pingResult = "Đang kiểm tra..."
-                scope.launch { pingResult = engine.checkServer(s.baseUrl) }
+                scope.launch { pingResult = checkServer(s.baseUrl) }
             }) { Text("Kiểm tra kết nối") }
             Spacer(Modifier.padding(horizontal = 6.dp))
             Text(pingResult, style = MaterialTheme.typography.bodySmall)
         }
 
-        SectionTitle("Giọng đọc")
-        VoicePicker(selected = s.voice) { v -> store.update { it.copy(voice = v) } }
-        Text(
-            "Dùng trong vBook hoặc app khác: Cài đặt Android > Chuyển văn bản thành giọng nói > " +
-                "Công cụ > chọn ZeroTTS. Giọng và các cài đặt dưới đây áp dụng cho cả cách đó.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 4.dp),
-        )
-
         SectionTitle("Cài đặt nâng cao của backend")
         Text(
-            "Áp dụng từ lần bấm Đọc hoặc nhảy câu kế tiếp.",
+            "Áp dụng từ câu kế tiếp mà app đọc truyện gửi sang.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -390,29 +405,11 @@ fun SettingsScreen(store: SettingsStore) {
             { "${it.roundToInt()} giây" },
         ) { v -> store.update { it.copy(maxSegmentSec = v.roundToInt()) } }
 
-        SectionTitle("Phát liền mạch (chỉ có trong app)")
-
-        SettingSlider(
-            "Tốc độ đọc",
-            "Đổi tốc độ ngay trong app, giữ nguyên cao độ giọng. Không tốn thêm tài nguyên backend.",
-            s.speed, 0.7f..1.8f, 0.05f, TtsSettings.DEF_SPEED, { "%.2f×".format(it) },
-        ) { v -> store.update { it.copy(speed = v) } }
-
-        SettingSlider(
-            "Đệm trước",
-            "Số giây audio phải sẵn sàng trước khi bắt đầu phát. Cao hơn thì ít bị ngắt giữa chừng nhưng chờ lâu hơn lúc đầu. Backend chậm (RTF gần 1) thì tăng lên.",
-            s.preBufferSec, 0f..15f, 0.5f, TtsSettings.DEF_PREBUFFER, { "%.1f giây".format(it) },
-        ) { v -> store.update { it.copy(preBufferSec = v) } }
-
-        SettingSlider(
-            "Tổng hợp trước song song",
-            "Số câu gửi lên backend cùng lúc. Đặt vượt số worker của backend (ZEROTTS_CONCURRENCY) chỉ làm hàng đợi dài thêm.",
-            s.prefetch.toFloat(), 1f..6f, 1f, TtsSettings.DEF_PREFETCH.toFloat(), { it.roundToInt().toString() },
-        ) { v -> store.update { it.copy(prefetch = v.roundToInt()) } }
+        SectionTitle("Engine")
 
         SettingSlider(
             "Khoảng lặng giữa câu",
-            "Im lặng chèn giữa hai câu liền nhau.",
+            "Im lặng chèn giữa hai đoạn khi một câu dài bị engine chia nhỏ. Chỗ nối giữa hai câu do app đọc truyện quyết định.",
             s.gapMs.toFloat(), 0f..600f, 10f, TtsSettings.DEF_GAP.toFloat(), { "${it.roundToInt()} ms" },
         ) { v -> store.update { it.copy(gapMs = v.roundToInt()) } }
 
@@ -453,6 +450,52 @@ fun SettingsScreen(store: SettingsStore) {
             store.update { TtsSettings(baseUrl = it.baseUrl, voice = it.voice, diagAuto = it.diagAuto) }
         }) { Text("Khôi phục mặc định cho tất cả cài đặt trên") }
         Spacer(Modifier.height(24.dp))
+    }
+}
+
+/**
+ * Khi vBook đọc bằng ZeroTTS lúc tắt màn hình, Android có thể chặn mở foreground
+ * service từ nền (EngineKeepAliveService). Bỏ tối ưu pin là ngoại lệ chính thức;
+ * HyperOS còn có mục "Tiết kiệm pin" riêng nằm trong trang thông tin app.
+ */
+@Composable
+private fun BatteryOptimizationRow() {
+    val context = LocalContext.current
+    val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    var exempt by remember { mutableStateOf(pm.isIgnoringBatteryOptimizations(context.packageName)) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        exempt = pm.isIgnoringBatteryOptimizations(context.packageName)
+    }
+    Text(
+        if (exempt) "Tối ưu pin: đã tắt cho ZeroTTS."
+        else "Tối ưu pin đang bật: khi app khác đọc lúc tắt màn hình, máy có thể đóng băng ZeroTTS giữa chừng.",
+        style = MaterialTheme.typography.bodySmall,
+        color = if (exempt) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+        modifier = Modifier.padding(top = 8.dp),
+    )
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (!exempt) {
+            OutlinedButton(onClick = {
+                val req = Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:${context.packageName}"),
+                )
+                try {
+                    launcher.launch(req)
+                } catch (_: Exception) {
+                    launcher.launch(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                }
+            }) { Text("Tắt tối ưu pin") }
+            Spacer(Modifier.padding(horizontal = 4.dp))
+        }
+        TextButton(onClick = {
+            launcher.launch(
+                Intent(
+                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${context.packageName}"),
+                ),
+            )
+        }) { Text("Mở cài đặt app") }
     }
 }
 

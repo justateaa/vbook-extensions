@@ -7,7 +7,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Mọi tham số đều khớp tên và khoảng giá trị của Gradio UI backend
- * (backend/app.py), cộng thêm vài tham số riêng của app để phát liền mạch.
+ * (backend/app.py), cộng thêm vài tham số riêng của engine.
  */
 data class TtsSettings(
     val baseUrl: String = "http://192.168.1.10:7860",
@@ -24,9 +24,6 @@ data class TtsSettings(
     val maxSegmentSec: Int = DEF_MAX_SEG,
 
     // --- Riêng của app ---
-    val speed: Float = DEF_SPEED,
-    val prefetch: Int = DEF_PREFETCH,
-    val preBufferSec: Float = DEF_PREBUFFER,
     val gapMs: Int = DEF_GAP,
     val diagAuto: Boolean = true,
 ) {
@@ -38,9 +35,6 @@ data class TtsSettings(
         const val DEF_REPETITION = 1.2f
         const val DEF_TAIL = 1
         const val DEF_MAX_SEG = 15
-        const val DEF_SPEED = 1.0f
-        const val DEF_PREFETCH = 3
-        const val DEF_PREBUFFER = 3.0f
         const val DEF_GAP = 150
     }
 }
@@ -83,9 +77,6 @@ class SettingsStore(context: Context) {
             tailFrames = sp.getInt("tailFrames", d.tailFrames),
             normalizeNumbers = sp.getBoolean("normalizeNumbers", d.normalizeNumbers),
             maxSegmentSec = sp.getInt("maxSegmentSec", d.maxSegmentSec),
-            speed = sp.getFloat("speed", d.speed),
-            prefetch = sp.getInt("prefetch", d.prefetch),
-            preBufferSec = sp.getFloat("preBufferSec", d.preBufferSec),
             gapMs = sp.getInt("gapMs", d.gapMs),
             diagAuto = sp.getBoolean("diagAuto", d.diagAuto),
         )
@@ -103,9 +94,6 @@ class SettingsStore(context: Context) {
             .putInt("tailFrames", s.tailFrames)
             .putBoolean("normalizeNumbers", s.normalizeNumbers)
             .putInt("maxSegmentSec", s.maxSegmentSec)
-            .putFloat("speed", s.speed)
-            .putInt("prefetch", s.prefetch)
-            .putFloat("preBufferSec", s.preBufferSec)
             .putInt("gapMs", s.gapMs)
             .putBoolean("diagAuto", s.diagAuto)
             .apply()
