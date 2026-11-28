@@ -40,6 +40,8 @@ class ZeroTtsService : TextToSpeechService() {
         const val SYSTEM_SEGMENT_SEC = 8
         /** Im lặng sau đoạn cuối mỗi lần gọi; phát chồng lúc câu kế đang tổng hợp. */
         const val END_PAD_MS = 200
+        /** Câu chỉ có "..." (cạn lời, lặng thinh): không có chữ để đọc, nhưng phải ngừng. */
+        const val ELLIPSIS_ONLY_MS = 900
         /** Phần đuôi chưa ghi, đủ để cắt im lặng cuối đoạn (model để lại ~80-100ms). */
         const val HOLD = RATE * 150 / 1000
         /** Đệm trước lần ghi đầu của mỗi lần gọi, đổi ~0,3s độ trễ lấy độ mượt. */
@@ -117,6 +119,11 @@ class ZeroTtsService : TextToSpeechService() {
             runBlocking {
                 current = coroutineContext[Job]
                 val segments = TextSegmenter.split(text, minOf(s.maxSegmentSec, SYSTEM_SEGMENT_SEC))
+                // Trước đây câu như `“...”` cho 0 đoạn và trả về ngay: người nghe không thấy
+                // chỗ lặng nào, câu sau đọc dính vào câu trước.
+                if (segments.isEmpty() && (text.contains("...") || text.contains('…'))) {
+                    bytesOut += write(callback, AudioShaper.silence(RATE, ELLIPSIS_ONLY_MS))
+                }
                 // Producer stream TỪNG đoạn một, nối tiếp, vào channel; luồng này ghi ra
                 // callback. audioAvailable() chặn theo tốc độ phát, còn producer chạy theo
                 // tốc độ render (RTF ~0,7), nên nó tự đi trước mà không tranh CPU backend
@@ -172,7 +179,14 @@ class ZeroTtsService : TextToSpeechService() {
                             segStart = true
                             // Đoạn cuối cũng có đuôi im lặng: nếu hệ thống/app gọi cắt phần cuối
                             // lúc kết thúc phát thì nó ăn vào im lặng chứ không ăn vào chữ cuối.
-                            val pad = if (ev.index < segments.size - 1) s.gapMs else END_PAD_MS
+                            // Hết câu thì nghỉ theo dấu câu. vBook gửi từng câu, nên đây chính là
+                            // khoảng ngừng giữa hai câu.
+                            val sentencePause = TextSegmenter.sentencePauseMs(segments[ev.index])
+                            val pad = if (ev.index < segments.size - 1) {
+                                sentencePause ?: s.gapMs
+                            } else {
+                                maxOf(END_PAD_MS, sentencePause ?: 0)
+                            }
                             bytesOut += write(callback, AudioShaper.silence(RATE, pad))
                         }
                     }

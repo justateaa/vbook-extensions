@@ -14,9 +14,27 @@ object TextSegmenter {
     const val CHARS_PER_SEC = 15
     private const val FIRST_SEGMENT_CHARS = 110
 
-    private val sentenceEnd = Regex("(?<=[.!?…])\\s+")
+    // Cắt sau dấu kết câu, kể cả khi có ngoặc đóng ngay sau (`à?” Cậu`), nhưng không
+    // cắt khi chữ sau viết thường: `Anh… anh về` là ngập ngừng, `“Thật à?” cô hỏi`
+    // là một câu. Backend tự tách câu và đặt nghỉ bên trong một đoạn.
+    private val sentenceEnd = Regex("(?<=[.!?…][\"”’']?)\\s+(?!\\p{Ll})")
     private val commaSplit = Regex("(?<=,)\\s+")
     private const val ENDS = ".!?…,;:\"'”’)]}"
+    private const val TRAILING_QUOTES = "\"'”’)]} "
+
+    /**
+     * Khoảng nghỉ sau một đoạn kết thúc bằng dấu kết câu, null nếu đoạn bị cắt giữa
+     * câu. Khớp SENTENCE_PAUSE_SEC của backend: nghỉ 0,15-0,2s nghe như đọc một mạch.
+     */
+    fun sentencePauseMs(segment: String): Int? {
+        val t = segment.trimEnd { it in TRAILING_QUOTES }
+        return when {
+            t.endsWith("…") || t.endsWith("...") -> 500
+            t.endsWith(".") -> 450
+            t.endsWith("!") || t.endsWith("?") -> 500
+            else -> null
+        }
+    }
 
     fun split(text: String, maxChunkSec: Int): List<String> {
         val maxChars = (maxChunkSec * CHARS_PER_SEC).coerceAtLeast(60)

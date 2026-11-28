@@ -22,12 +22,14 @@ import time
 import gradio as gr
 import numpy as np
 
+import re
+
 from zerotts import ZeroTTS
-from zerotts.audio import concat_with_silence
 from zerotts.chunking import (
     chunk_text,
     clean_segment_punctuation,
     normalize_punctuation,
+    split_sentences,
 )
 from zerotts.text_norm import normalize_vi_text
 
@@ -167,12 +169,82 @@ def voice_preview(voice: str) -> str | None:
     return VOICES.get(voice, {}).get("preview")
 
 
-def _segments(text: str, max_chunk_sec: float, normalize_numbers: bool) -> list[str]:
-    """Exactly the segments that will be sent to the model."""
+# Khoảng nghỉ sau mỗi đoạn. Đoạn kết thúc một câu thì nghỉ theo dấu kết câu;
+# đoạn bị cắt giữa câu (câu quá dài) thì nghỉ ngắn như trước. Đo trên maichi:
+# nghỉ đều 0,15-0,2s nghe như đọc một mạch; 0,45-0,5s mới ra chỗ ngừng câu.
+SEGMENT_GAP_SEC = 0.15
+SENTENCE_PAUSE_SEC = {".": 0.45, "!": 0.5, "?": 0.5, "…": 0.5}
+
+_ELLIPSIS_RE = re.compile(r"\.{3,}|…[.…]*")
+_HESITATION_RE = re.compile(r"…\s+(?=\w)")
+_DASH_RE = re.compile(r"\s*[—–]\s*")
+_END_IN_QUOTE_RE = re.compile(r"([.!?…])([\"'])")
+# "…" là một token riêng trong vocab của model, và model đọc nó có ngập ngừng (đã
+# nghe thử trên maichi, so với đổi thành dấu phẩy/chấm). Nhưng split_sentences cắt
+# câu sau nó, và clean_segment_punctuation đổi nó thành "," hoặc "." — nên trong
+# lúc tách/làm sạch nó được thay bằng một chữ cái (\w) mà hai hàm đó để yên.
+_ELLIPSIS_MARK = "ǂ"
+
+
+def _fix_punct(text: str) -> str:
+    """Giữ các tín hiệu lời thoại mà clean_segment_punctuation sẽ làm mất.
+
+    - Ngoặc kép cong -> thẳng: clean_segment_punctuation giữ " ' nhưng đổi “ ” thành
+      dấu phẩy, nên `vọng ra: “Anh` thành `vọng ra:, Anh`.
+    - "..." / "…." -> "…" (một token); gạch ngang -> dấu phẩy.
+    - Đưa dấu kết câu ra ngoài ngoặc đóng: `à?"` -> `à"?`. Không thế thì câu không
+      được tách ở đây (sau ? là ngoặc, không phải khoảng trắng) và ? bị đổi thành
+      dấu phẩy, mất giọng hỏi.
+    """
+    text = text.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+    text = _ELLIPSIS_RE.sub("…", text.replace(_ELLIPSIS_MARK, ""))
+    text = _DASH_RE.sub(", ", text)
+    return _END_IN_QUOTE_RE.sub(r"\2\1", text)
+
+
+def _clean_keep_ellipsis(segment: str) -> str:
+    """clean_segment_punctuation, nhưng giữ "…" ở giữa và cuối đoạn."""
+    # Trả "…" về trong ngoặc (_fix_punct đưa nó ra ngoài chỉ để tách câu):
+    # `"Anh"…` -> `"Anh…"`, giống văn bản gốc.
+    segment = re.sub(r"([\"']+)([…" + _ELLIPSIS_MARK + r"])", r"\2\1", segment)
+    seg = clean_segment_punctuation(segment.replace("…", _ELLIPSIS_MARK))
+    # Mark ở cuối là \w nên hàm trên thêm "." sau nó.
+    seg = re.sub(_ELLIPSIS_MARK + r"+\.$", "…", seg).replace(_ELLIPSIS_MARK, "…")
+    # Đoạn chỉ còn dấu câu (vd. `"…"`) thì không gửi model: không có chữ, model đọc ra tạp âm.
+    return seg if any(c.isalnum() for c in seg) else ""
+
+
+def _segments(
+    text: str, max_chunk_sec: float, normalize_numbers: bool
+) -> list[tuple[str, float]]:
+    """Exactly the segments that will be sent to the model, each with the pause
+    (seconds) to put after it. Mỗi câu là một lượt đọc riêng để model đặt ngữ
+    điệu theo đúng dấu kết câu của nó."""
+    text = _fix_punct(text)
     if normalize_numbers:
         text = normalize_vi_text(text)
-    raw = chunk_text(normalize_punctuation(text), max_chunk_sec=float(max_chunk_sec))
-    return [s for s in (clean_segment_punctuation(x) for x in raw) if s]
+    text = normalize_punctuation(text)
+    # "…" giữa câu (chữ sau viết thường) là ngập ngừng, không phải hết câu: che nó
+    # khỏi split_sentences, nếu không `Anh… anh về` thành hai câu `Anh…` / `anh về`.
+    text = _HESITATION_RE.sub(
+        lambda m: _ELLIPSIS_MARK + " " if m.string[m.end()].islower() else m.group(0), text
+    )
+    out: list[tuple[str, float]] = []
+    for sent in split_sentences(text):
+        pieces = [p for p in (_clean_keep_ellipsis(x) for x in chunk_text(sent, float(max_chunk_sec))) if p]
+        for j, p in enumerate(pieces):
+            pause = SENTENCE_PAUSE_SEC.get(p[-1], SEGMENT_GAP_SEC) if j == len(pieces) - 1 else SEGMENT_GAP_SEC
+            out.append((p, pause))
+    return out
+
+
+def _join_with_pauses(chunks: list[np.ndarray], pauses: list[float]) -> np.ndarray:
+    parts: list[np.ndarray] = []
+    for i, c in enumerate(chunks):
+        if i:
+            parts.append(np.zeros(int(pauses[i - 1] * SAMPLE_RATE), dtype=np.float32))
+        parts.append(np.asarray(c, dtype=np.float32).reshape(-1))
+    return np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
 
 
 def synthesize(
@@ -261,7 +333,7 @@ def synthesize(
 
     t0 = time.perf_counter()
     chunks = []
-    for i, segment in enumerate(segments):
+    for i, (segment, _pause) in enumerate(segments):
         progress((i, len(segments)), desc=f"Segment {i + 1}/{len(segments)}")
         chunks.append(
             tts.synthesize(
@@ -277,8 +349,7 @@ def synthesize(
         )
     progress((len(segments), len(segments)), desc="Decoding")
 
-    audio = concat_with_silence(chunks, silence_sec=0.15, sample_rate=SAMPLE_RATE)
-    audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+    audio = _join_with_pauses(chunks, [p for _, p in segments])
 
     min_samples = int(MIN_CLIP_SEC * SAMPLE_RATE)
     if 0 < audio.shape[0] < min_samples:
@@ -319,7 +390,6 @@ from scipy.signal import firwin, lfilter, lfilter_zi
 # Giới hạn job stream chạy cùng lúc, tách khỏi hàng đợi của Gradio. Vượt số này
 # thì request chờ, không chen nhau làm chậm tất cả (RTF lên 1,1x khi 3 job song song).
 _STREAM_SLOTS = threading.BoundedSemaphore(int(os.environ.get("ZEROTTS_STREAM_CONCURRENCY", str(N_CONCURRENCY))))
-STREAM_GAP_SEC = 0.15  # giống concat_with_silence ở đường /synthesize
 STREAM_MAX_FRAMES = int(os.environ.get("ZEROTTS_STREAM_MAX_FRAMES", "4"))
 
 
@@ -421,9 +491,9 @@ def synthesize_pcm_stream(params: dict, req_id: str):
     first = None
     samples = 0
     try:
-        for i, segment in enumerate(segments):
+        for i, (segment, _pause) in enumerate(segments):
             if i:
-                gap = dec(np.zeros(int(STREAM_GAP_SEC * SAMPLE_RATE), dtype=np.float32))
+                gap = dec(np.zeros(int(segments[i - 1][1] * SAMPLE_RATE), dtype=np.float32))
                 samples += len(gap)
                 yield _to_pcm16(gap)
             for chunk in tts.synthesize_stream(
