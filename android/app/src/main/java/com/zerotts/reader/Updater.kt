@@ -65,6 +65,8 @@ object Updater {
     @Volatile private var pendingCode = -1L
     /** Bản người dùng đã bấm Huỷ: không tự hỏi lại trong lần chạy này, trừ khi bấm "Kiểm tra ngay". */
     @Volatile private var declinedCode = -1L
+    /** Session do tiến trình này tạo; kết quả của session khác thì bỏ qua. */
+    @Volatile private var sessionId = -1
 
     fun installedVersion(ctx: Context): Pair<Long, String> {
         val pi = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
@@ -202,6 +204,7 @@ object Updater {
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                     (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
                 pendingCode = rel.versionCode
+                sessionId = id
                 session.commit(PendingIntent.getBroadcast(ctx, id, intent, flags).intentSender)
             }
         } catch (e: Exception) {
@@ -213,6 +216,11 @@ object Updater {
     }
 
     internal fun onStatus(ctx: Context, intent: Intent) {
+        val sid = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+        if (sid != sessionId) {
+            Diag.w("update", "bỏ qua kết quả của session lạ $sid (đang chờ $sessionId)")
+            return
+        }
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         val version = intent.getStringExtra(UpdateReceiver.EXTRA_VERSION) ?: "?"
         when (status) {
@@ -220,6 +228,17 @@ object Updater {
                 @Suppress("DEPRECATION")
                 val confirm = (if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
                 else intent.getParcelableExtra(Intent.EXTRA_INTENT)) ?: return
+                // Chỉ mở hộp thoại của trình cài hệ thống, và không chuyển quyền URI nào
+                // theo intent: nó đến từ extra, không phải do app dựng.
+                val target = confirm.resolveActivity(ctx.packageManager)?.packageName
+                if (target == null || !isSystemPackage(ctx, target)) {
+                    Diag.w("update", "bỏ qua intent xác nhận trỏ tới $target, không phải app hệ thống")
+                    return
+                }
+                confirm.removeFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION,
+                )
                 confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 Diag.i("update", "máy yêu cầu xác nhận cài bản $version")
                 if (foreground) {
@@ -247,6 +266,13 @@ object Updater {
                 Diag.w("update", "cài bản $version: status=$status $msg")
             }
         }
+    }
+
+    private fun isSystemPackage(ctx: Context, pkg: String): Boolean = try {
+        val ai = ctx.packageManager.getApplicationInfo(pkg, 0)
+        ai.flags and (android.content.pm.ApplicationInfo.FLAG_SYSTEM or android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+    } catch (_: Exception) {
+        false
     }
 
     private fun notify(ctx: Context, version: String, confirm: Intent) {

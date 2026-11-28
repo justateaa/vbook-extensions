@@ -356,6 +356,22 @@ def _to_pcm16(x: np.ndarray) -> bytes:
     return np.clip(x * 32767.0, -32768, 32767).astype("<i2").tobytes()
 
 
+def _clamp(params: dict, key: str, default, lo, hi, cast=float):
+    """Giới hạn đúng khoảng của slider Gradio. Gradio tự chặn ở UI/API của nó;
+    /stream thì không, nên không có dòng này là ai trong LAN cũng gửi được
+    eoa_extra_frames hay max_chunk_sec khổng lồ để chiếm CPU."""
+    try:
+        v = cast(params.get(key, default))
+    except (TypeError, ValueError):
+        v = default
+    if v != v:  # NaN
+        v = default
+    return max(lo, min(hi, v))
+
+
+STREAM_SLOT_WAIT_SEC = float(os.environ.get("ZEROTTS_STREAM_SLOT_WAIT_SEC", "60"))
+
+
 def synthesize_pcm_stream(params: dict, req_id: str):
     """Generator trả byte PCM s16le mono theo từng mẩu, ở sample rate yêu cầu."""
     text = str(params.get("text") or "").strip()
@@ -367,7 +383,7 @@ def synthesize_pcm_stream(params: dict, req_id: str):
     dec = _Decimator(factor)
 
     segments = _segments(
-        text, float(params.get("max_chunk_sec", 15.0)), bool(params.get("normalize_numbers", True))
+        text, _clamp(params, "max_chunk_sec", 15.0, 5.0, 25.0), bool(params.get("normalize_numbers", True))
     ) if text else []
     if not segments:
         # Cùng lý do với đường /synthesize: không trả số 0 tuyệt đối.
@@ -379,21 +395,24 @@ def synthesize_pcm_stream(params: dict, req_id: str):
 
     kw = dict(
         voice=voice,
-        cfg_scale=float(params.get("cfg_scale", 1.0)),
-        audio_temperature=float(params.get("temperature", 0.8)),
-        audio_topk=int(params.get("top_k", 25)),
-        audio_topp=float(params.get("top_p", 0.95)),
-        audio_repetition_penalty=float(params.get("repetition_penalty", 1.2)),
-        eoa_extra_frames=int(params.get("eoa_extra_frames", 1)),
+        cfg_scale=_clamp(params, "cfg_scale", 1.0, 1.0, 4.0),
+        audio_temperature=_clamp(params, "temperature", 0.8, 0.1, 1.5),
+        audio_topk=_clamp(params, "top_k", 25, 1, 200, int),
+        audio_topp=_clamp(params, "top_p", 0.95, 0.1, 1.0),
+        audio_repetition_penalty=_clamp(params, "repetition_penalty", 1.2, 1.0, 2.0),
+        eoa_extra_frames=_clamp(params, "eoa_extra_frames", 1, 0, 4, int),
     )
     # Cỡ mẩu: bắt đầu first_frames khung rồi nhân đôi tới max_frames (mỗi khung
     # 0,08s). Mặc định của thư viện là 1 -> 16; 16 khung = 1,28s về một cục, nên
     # client cần đệm hơn 1s mới không đứt. Mô phỏng với nhịp mẩu thật ở RTF ~0,93:
     # max 4 khung + đệm 0,4s phía app thì 0 lần đứt, max 16 thì 2 lần; RTF như nhau.
-    first_frames = max(1, min(64, int(params.get("first_chunk_frames", 1))))
-    max_frames = max(first_frames, min(64, int(params.get("max_chunk_frames", STREAM_MAX_FRAMES))))
+    first_frames = _clamp(params, "first_chunk_frames", 1, 1, 64, int)
+    max_frames = max(first_frames, _clamp(params, "max_chunk_frames", STREAM_MAX_FRAMES, 1, 64, int))
     t_wait = time.perf_counter()
-    _STREAM_SLOTS.acquire()
+    # Không chờ vô hạn: hết slot quá lâu thì kết thúc luồng rỗng, client tự thử lại.
+    if not _STREAM_SLOTS.acquire(timeout=STREAM_SLOT_WAIT_SEC):
+        print(f"[STR {req_id}] hết slot sau {STREAM_SLOT_WAIT_SEC:.0f}s, bỏ request", flush=True)
+        return
     t0 = time.perf_counter()
     first = None
     samples = 0
@@ -689,10 +708,15 @@ if __name__ == "__main__":
             params = await request.json()
         except Exception:  # noqa: BLE001
             return JSONResponse({"error": "body phải là JSON"}, status_code=400)
+        if not isinstance(params, dict):
+            return JSONResponse({"error": "body phải là JSON object"}, status_code=400)
         text = str(params.get("text") or "")
         if len(text) > MAX_TEXT_CHARS:
             return JSONResponse({"error": f"quá dài ({len(text)} > {MAX_TEXT_CHARS})"}, status_code=413)
-        rate = int(params.get("rate") or MP3_RATE)
+        try:
+            rate = int(params.get("rate") or MP3_RATE)
+        except (TypeError, ValueError):
+            rate = -1
         if rate <= 0 or SAMPLE_RATE % rate:
             return JSONResponse({"error": f"rate phải chia hết {SAMPLE_RATE}"}, status_code=400)
         req_id = f"{time.time():.3f}"
