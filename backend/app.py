@@ -304,6 +304,147 @@ def synthesize(
     return out_path, report
 
 
+# ── streaming ────────────────────────────────────────────────────────────────
+# Đường /synthesize ở trên trả MỘT file sau khi tổng hợp xong cả câu: người nghe
+# chờ trọn thời gian render (đo trên máy thật 1,3-5,6s mỗi câu), trong khi tải file
+# chỉ mất ~30ms. Đường này phát PCM ngay khi model sinh được vài khung đầu, qua
+# synthesize_stream() có sẵn trong zerotts. Gradio không làm được việc này nên nó
+# là route FastAPI riêng (xem __main__), chỉ app Android dùng; extension vBook vẫn
+# đi đường cũ vì nó cần nguyên file.
+
+import threading
+
+from scipy.signal import firwin, lfilter, lfilter_zi
+
+# Giới hạn job stream chạy cùng lúc, tách khỏi hàng đợi của Gradio. Vượt số này
+# thì request chờ, không chen nhau làm chậm tất cả (RTF lên 1,1x khi 3 job song song).
+_STREAM_SLOTS = threading.BoundedSemaphore(int(os.environ.get("ZEROTTS_STREAM_CONCURRENCY", str(N_CONCURRENCY))))
+STREAM_GAP_SEC = 0.15  # giống concat_with_silence ở đường /synthesize
+STREAM_MAX_FRAMES = int(os.environ.get("ZEROTTS_STREAM_MAX_FRAMES", "4"))
+
+
+class _Decimator:
+    """Hạ sample rate theo hệ số nguyên, giữ trạng thái bộ lọc giữa các mẩu.
+
+    Lọc từng mẩu độc lập (resample_poly) sẽ để lại tiếng tách ở mỗi chỗ nối, vì
+    mép mẩu bị coi như kề với số 0.
+    """
+
+    def __init__(self, factor: int):
+        self.factor = factor
+        self.phase = 0
+        if factor > 1:
+            self.taps = firwin(64 * factor + 1, 0.9 / factor)
+            self.zi = lfilter_zi(self.taps, 1.0) * 0.0
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        if self.factor == 1:
+            return x
+        y, self.zi = lfilter(self.taps, 1.0, x, zi=self.zi)
+        out = y[self.phase :: self.factor]
+        self.phase = (self.phase - len(x)) % self.factor
+        return out
+
+    def flush(self) -> np.ndarray:
+        """Xả phần đuôi còn nằm trong bộ lọc (độ trễ nhóm ~32 mẫu ở 48 kHz)."""
+        if self.factor == 1:
+            return np.zeros(0, dtype=np.float32)
+        return self(np.zeros(len(self.taps) // 2, dtype=np.float32))
+
+
+def _to_pcm16(x: np.ndarray) -> bytes:
+    return np.clip(x * 32767.0, -32768, 32767).astype("<i2").tobytes()
+
+
+def _clamp(params: dict, key: str, default, lo, hi, cast=float):
+    """Giới hạn đúng khoảng của slider Gradio. Gradio tự chặn ở UI/API của nó;
+    /stream thì không, nên không có dòng này là ai trong LAN cũng gửi được
+    eoa_extra_frames hay max_chunk_sec khổng lồ để chiếm CPU."""
+    try:
+        v = cast(params.get(key, default))
+    except (TypeError, ValueError):
+        v = default
+    if v != v:  # NaN
+        v = default
+    return max(lo, min(hi, v))
+
+
+STREAM_SLOT_WAIT_SEC = float(os.environ.get("ZEROTTS_STREAM_SLOT_WAIT_SEC", "60"))
+
+
+def synthesize_pcm_stream(params: dict, req_id: str):
+    """Generator trả byte PCM s16le mono theo từng mẩu, ở sample rate yêu cầu."""
+    text = str(params.get("text") or "").strip()
+    voice = params.get("voice") or DEFAULT_VOICE
+    if voice not in VOICES:
+        voice = DEFAULT_VOICE
+    rate = int(params.get("rate") or MP3_RATE)
+    factor = SAMPLE_RATE // rate
+    dec = _Decimator(factor)
+
+    segments = _segments(
+        text, _clamp(params, "max_chunk_sec", 15.0, 5.0, 25.0), bool(params.get("normalize_numbers", True))
+    ) if text else []
+    if not segments:
+        # Cùng lý do với đường /synthesize: không trả số 0 tuyệt đối.
+        n = int(SILENCE_SEC * rate)
+        rng = np.random.default_rng(0)
+        yield rng.integers(-16, 17, size=n, endpoint=False).astype("<i2").tobytes()
+        print(f"[STR {req_id}] không có gì để đọc -> khoảng lặng", flush=True)
+        return
+
+    kw = dict(
+        voice=voice,
+        cfg_scale=_clamp(params, "cfg_scale", 1.0, 1.0, 4.0),
+        audio_temperature=_clamp(params, "temperature", 0.8, 0.1, 1.5),
+        audio_topk=_clamp(params, "top_k", 25, 1, 200, int),
+        audio_topp=_clamp(params, "top_p", 0.95, 0.1, 1.0),
+        audio_repetition_penalty=_clamp(params, "repetition_penalty", 1.2, 1.0, 2.0),
+        eoa_extra_frames=_clamp(params, "eoa_extra_frames", 1, 0, 4, int),
+    )
+    # Cỡ mẩu: bắt đầu first_frames khung rồi nhân đôi tới max_frames (mỗi khung
+    # 0,08s). Mặc định của thư viện là 1 -> 16; 16 khung = 1,28s về một cục, nên
+    # client cần đệm hơn 1s mới không đứt. Mô phỏng với nhịp mẩu thật ở RTF ~0,93:
+    # max 4 khung + đệm 0,4s phía app thì 0 lần đứt, max 16 thì 2 lần; RTF như nhau.
+    first_frames = _clamp(params, "first_chunk_frames", 1, 1, 64, int)
+    max_frames = max(first_frames, _clamp(params, "max_chunk_frames", STREAM_MAX_FRAMES, 1, 64, int))
+    t_wait = time.perf_counter()
+    # Không chờ vô hạn: hết slot quá lâu thì kết thúc luồng rỗng, client tự thử lại.
+    if not _STREAM_SLOTS.acquire(timeout=STREAM_SLOT_WAIT_SEC):
+        print(f"[STR {req_id}] hết slot sau {STREAM_SLOT_WAIT_SEC:.0f}s, bỏ request", flush=True)
+        return
+    t0 = time.perf_counter()
+    first = None
+    samples = 0
+    try:
+        for i, segment in enumerate(segments):
+            if i:
+                gap = dec(np.zeros(int(STREAM_GAP_SEC * SAMPLE_RATE), dtype=np.float32))
+                samples += len(gap)
+                yield _to_pcm16(gap)
+            for chunk in tts.synthesize_stream(
+                segment, first_chunk_frames=first_frames, max_chunk_frames=max_frames, **kw
+            ):
+                out = dec(np.asarray(chunk, dtype=np.float32).reshape(-1))
+                if first is None:
+                    first = time.perf_counter() - t0
+                samples += len(out)
+                yield _to_pcm16(out)
+        tail = dec.flush()
+        samples += len(tail)
+        yield _to_pcm16(tail)
+    finally:
+        _STREAM_SLOTS.release()
+        elapsed = time.perf_counter() - t0
+        sec = samples / rate
+        print(
+            f"[STR {req_id}] {len(segments)} đoạn, {sec:.2f}s audio, chờ slot "
+            f"{t0 - t_wait:.2f}s, tiếng đầu sau {first if first is not None else -1:.2f}s, "
+            f"xong sau {elapsed:.2f}s (RTF {elapsed / max(sec, 1e-6):.2f}x)",
+            flush=True,
+        )
+
+
 # Texts are the authors' own web-UI samples (webui/test_samples.txt in the
 # ZeroTTS repo, MIT) — plain Vietnamese, code-switched English, numbers/dates,
 # narration and a news read.
@@ -467,6 +608,150 @@ if __name__ == "__main__":
 
     fastapi_app = FastAPI()
 
+    # Nhật ký chẩn đoán từ app Android (android/.../Diag.kt). Mỗi sự kiện in ra
+    # stdout (`docker logs zerotts | grep DIAG`) và nối vào file trên volume để
+    # sống qua restart. Không bao giờ ném lỗi ra client: log hỏng không được
+    # làm app đọc truyện hỏng theo.
+    from fastapi import Request
+    from fastapi.responses import PlainTextResponse
+
+    _DIAG_FILE = os.path.join(os.environ.get("HF_HOME", "/tmp"), "diag.log")
+    _DIAG_MAX_BYTES = 5 * 1024 * 1024
+
+    @fastapi_app.post("/diag")
+    async def _diag_post(request: Request):
+        try:
+            raw = await request.body()
+            if len(raw) > 512 * 1024:
+                return {"ok": False, "error": "quá lớn"}
+            import json as _json
+
+            data = _json.loads(raw)
+            head = (
+                f"sid={str(data.get('session', '?'))[:12]} "
+                f"dev={str(data.get('device', '?'))[:40]!r} "
+                f"sdk={data.get('sdk', '?')} app={data.get('app', '?')}"
+            )
+            lines = []
+            for ev in (data.get("events") or [])[:2000]:
+                ts = time.strftime("%H:%M:%S", time.localtime(float(ev.get("t", 0)) / 1000))
+                msg = str(ev.get("msg", "")).replace("\n", "\n    ")
+                lines.append(f"[DIAG {head}] {ts} {ev.get('lvl', '?')} {ev.get('tag', '?')}: {msg}")
+            for line in lines:
+                print(line, flush=True)
+            if lines:
+                try:
+                    if os.path.exists(_DIAG_FILE) and os.path.getsize(_DIAG_FILE) > _DIAG_MAX_BYTES:
+                        os.replace(_DIAG_FILE, _DIAG_FILE + ".old")
+                    with open(_DIAG_FILE, "a", encoding="utf-8") as f:
+                        f.write("\n".join(lines) + "\n")
+                except OSError as e:
+                    print(f"[DIAG] không ghi được file: {e}", flush=True)
+            return {"ok": True, "received": len(lines)}
+        except Exception as e:  # noqa: BLE001
+            print(f"[DIAG] body lỗi: {e!r}", flush=True)
+            return {"ok": False}
+
+    # Bản cập nhật app Android. `./gradlew publishUpdate` (android/) ghi zerotts.apk
+    # và latest.json vào backend/releases, thư mục này mount vào /releases. App đọc
+    # latest.json lúc mở và lúc engine rảnh, thấy versionCode lớn hơn thì tự tải, so
+    # sha256 rồi cài. Android chỉ cho cài đè APK cùng khoá ký, nên một APK lạ trong
+    # LAN không thay được app.
+    from fastapi.responses import FileResponse, JSONResponse
+
+    _RELEASE_DIR = os.environ.get("ZEROTTS_RELEASE_DIR", "/releases")
+
+    @fastapi_app.get("/app/latest.json")
+    async def _app_latest():
+        try:
+            with open(os.path.join(_RELEASE_DIR, "latest.json"), encoding="utf-8") as f:
+                import json as _json
+
+                data = _json.load(f)
+        except (OSError, ValueError):
+            return JSONResponse({"error": "chưa có bản phát hành"}, status_code=404)
+        return JSONResponse(data, headers={"Cache-Control": "no-cache"})
+
+    @fastapi_app.get("/app/zerotts.apk")
+    async def _app_apk():
+        path = os.path.join(_RELEASE_DIR, "zerotts.apk")
+        if not os.path.isfile(path):
+            return JSONResponse({"error": "chưa có bản phát hành"}, status_code=404)
+        return FileResponse(
+            path,
+            media_type="application/vnd.android.package-archive",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @fastapi_app.get("/diag", response_class=PlainTextResponse)
+    async def _diag_get(n: int = 300):
+        """200 dòng log gần nhất, mở bằng trình duyệt cho tiện."""
+        try:
+            with open(_DIAG_FILE, encoding="utf-8") as f:
+                return "".join(f.readlines()[-max(1, min(n, 5000)):])
+        except OSError:
+            return "(chưa có log nào)"
+
+    from fastapi.responses import JSONResponse, StreamingResponse
+
+    # App riêng cho /stream, KHÔNG qua hai middleware @fastapi_app.middleware("http")
+    # bên dưới. Chúng là BaseHTTPMiddleware: client ngắt giữa chừng thì response bên
+    # trong kẹt mãi ở send() vào memory stream không ai đọc, generator không bao giờ
+    # được đóng và slot tổng hợp bị giữ vĩnh viễn. Đo được: ngắt 4 stream, 2 slot kẹt.
+    stream_app = FastAPI()
+
+    @stream_app.post("/stream")
+    async def _stream(request: Request):
+        """PCM s16le mono, chunked. Body JSON cùng tên tham số với /synthesize,
+        thêm "rate" (mặc định ZEROTTS_MP3_RATE, phải chia hết 48000)."""
+        try:
+            params = await request.json()
+        except Exception:  # noqa: BLE001
+            return JSONResponse({"error": "body phải là JSON"}, status_code=400)
+        if not isinstance(params, dict):
+            return JSONResponse({"error": "body phải là JSON object"}, status_code=400)
+        text = str(params.get("text") or "")
+        if len(text) > MAX_TEXT_CHARS:
+            return JSONResponse({"error": f"quá dài ({len(text)} > {MAX_TEXT_CHARS})"}, status_code=413)
+        try:
+            rate = int(params.get("rate") or MP3_RATE)
+        except (TypeError, ValueError):
+            rate = -1
+        if rate <= 0 or SAMPLE_RATE % rate:
+            return JSONResponse({"error": f"rate phải chia hết {SAMPLE_RATE}"}, status_code=400)
+        req_id = f"{time.time():.3f}"
+        ua = (request.headers.get("user-agent") or "-")[:60]
+        print(f"[STR {req_id}] ext=v{request.headers.get('x-zerotts-ext', '-')} ua={ua!r} len={len(text)}", flush=True)
+        from starlette.concurrency import run_in_threadpool
+
+        async def body():
+            # Không đưa thẳng generator đồng bộ cho StreamingResponse: khi client ngắt
+            # (vBook bỏ qua câu), Starlette bỏ dở mà không đóng nó, finally không chạy
+            # và slot bị giữ mãi. Đo được: ngắt 4 stream thì 3 slot kẹt, request sau
+            # treo vô hạn. Ở đây tự đóng: CancelledError rơi vào chỗ await, rồi
+            # gen.close() chạy finally (trả slot). Lúc đó next() trong thread đã xong
+            # vì anyio không bỏ ngang thread, nên close() không đụng generator đang chạy.
+            gen = synthesize_pcm_stream(params, req_id)
+            try:
+                while True:
+                    chunk = await run_in_threadpool(next, gen, None)
+                    if chunk is None:
+                        break
+                    yield chunk
+            finally:
+                gen.close()
+
+        return StreamingResponse(
+            body(),
+            media_type="application/octet-stream",
+            headers={
+                "X-Sample-Rate": str(rate),
+                # Báo proxy (cloudflared, nginx) đừng gom luồng lại rồi mới gửi.
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     @fastapi_app.middleware("http")
     async def _log_http(request, call_next):
         t0 = time.time()
@@ -481,13 +766,76 @@ if __name__ == "__main__":
         )
         return response
 
+    # Gradio chỉ nạp app.api_info khi có ai GET "/" hoặc "/gradio_api/info".
+    # demo.launch() tự làm việc đó lúc khởi động, mount_gradio_app thì không.
+    # Thiếu nó, POST /gradio_api/call/v2/<api> ném TypeError -> HTTP 500 cho tới
+    # khi có người mở Web UI. App Android và extension vBook chỉ gọi v2, nên sau
+    # mỗi lần container restart là mất tiếng. Gọi đúng route /info (không tự dựng
+    # api_info) để trang "Use via API" vẫn đủ code snippet. Kiểm tra mỗi request
+    # chứ không dùng cờ một lần, để tự lành nếu Gradio xoá cache.
+    import asyncio
+
+    import httpx
+    from starlette.routing import Mount
+
+    _gradio = {}
+    _api_info_lock = asyncio.Lock()
+
+    @fastapi_app.middleware("http")
+    async def _ensure_api_info(request, call_next):
+        g = _gradio.get("app")
+        if (
+            g is not None
+            and "/gradio_api/call/v2/" in request.url.path
+            and getattr(g, "api_info", "") is None
+        ):
+            async with _api_info_lock:
+                if g.api_info is None:
+                    try:
+                        async with httpx.AsyncClient(
+                            transport=httpx.ASGITransport(app=g),
+                            base_url=str(request.base_url).rstrip("/"),
+                        ) as c:
+                            r = await c.get("/gradio_api/info")
+                        print(f"[HTTP] nạp api_info cho v2 -> {r.status_code}", flush=True)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[HTTP] nạp api_info lỗi: {e!r}", flush=True)
+        return await call_next(request)
+
     _queued = demo.queue(default_concurrency_limit=N_CONCURRENCY)
     _kw = {}
     if "css" in inspect.signature(gr.mount_gradio_app).parameters:
         _kw["css"] = CSS
     mounted = gr.mount_gradio_app(fastapi_app, _queued, path="/", **_kw)
+    _gradio["app"] = next(
+        (r.app for r in mounted.routes if isinstance(r, Mount) and hasattr(r.app, "api_info")),
+        None,
+    )
+    if _gradio["app"] is None:
+        print("[HTTP] CẢNH BÁO: không tìm thấy app Gradio đã mount, v2 có thể trả 500", flush=True)
+    async def root_app(scope, receive, send):
+        if scope["type"] == "http" and scope["path"] == "/stream":
+            t0 = time.time()
+            status = {}
+
+            async def _send(msg):
+                if msg["type"] == "http.response.start":
+                    status["code"] = msg["status"]
+                await send(msg)
+
+            try:
+                await stream_app(scope, receive, _send)
+            finally:
+                print(
+                    f"[HTTP] {scope['method']:4} /stream -> {status.get('code', '?')} "
+                    f"(kết thúc sau {time.time() - t0:.2f}s)",
+                    flush=True,
+                )
+            return
+        await mounted(scope, receive, send)
+
     uvicorn.run(
-        mounted,
+        root_app,
         host=os.environ.get("GRADIO_SERVER_NAME", "127.0.0.1"),
         port=int(os.environ.get("GRADIO_SERVER_PORT", "7860")),
         log_level="warning",

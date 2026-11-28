@@ -16,7 +16,7 @@ gọi trong `src/tts.js` là 3 chặng:
 2. `GET /gradio_api/call/synthesize/<event_id>` → đọc SSE tới khi `event: complete`, rút URL file
 3. `GET <url file>` → `response.base64()` → trả cho app
 
-Audio ra là MP3. `app.py` trong `docker/` đặt `gr.Audio(format="mp3")`; bản gốc trên
+Audio ra là MP3. `app.py` trong `backend/` đặt `gr.Audio(format="mp3")`; bản gốc trên
 HF Space phục vụ WAV thô 48 kHz, nặng gấp ~5,4 lần và vBook phát được vài câu là tắt
 tiếng. Xem mục "Vì sao MP3" bên dưới.
 
@@ -37,10 +37,10 @@ Dùng để thử cho biết thì được. Nghe truyện dài thì nên tự ho
 
 Cùng một giao thức, chỉ đổi `ZEROTTS_URL` trong cài đặt extension.
 
-**Cách 1 — Docker (thư mục `docker/`).**
+**Cách 1 — Docker (thư mục `backend/` ở root repo).**
 
 ```bash
-cd docker
+cd backend                          # từ root repo
 docker compose up -d --build
 docker compose logs -f zerotts     # chờ dòng "Loaded in ...s — voices: [...]"
 ```
@@ -189,10 +189,10 @@ const DOWNLOAD_TIMEOUT = 30000;
 Mỗi `fetch` của vBook là đồng bộ và chặn luồng gọi, mà `execute()` gọi ba cái liên tiếp,
 nên tổng ba số trên chính là khoảng thời gian một luồng của app bị giữ khi có sự cố.
 Đặt rộng tay không phải "an toàn": bản đầu để `RENDER_TIMEOUT = 300000` và app bị đơ.
-Muốn đổi thì sửa thẳng trong `tts.js` rồi `python build.py`.
+Muốn đổi thì sửa thẳng trong `tts.js` rồi `python scripts/build.py`.
 
 `max_length` để `120` chứ không phải `200` như Google TTS là có lý do: Google trả MP3
-(~40 KB mỗi đoạn). Với backend trong `docker/` đã đổi sang MP3 thì kích thước tương
+(~40 KB mỗi đoạn). Với backend trong `backend/` đã đổi sang MP3 thì kích thước tương
 đương, nên con số này không còn gắt như trước. Nhưng nếu app chia **theo câu** thì
 `max_length` chỉ là trần, không phải đích — nâng lên cũng không làm đoạn dài thêm.
 
@@ -216,21 +216,20 @@ Không nhân bản giọng mới được: bộ mã hoá giọng (voice encoder)
 ## Cấu trúc
 
 ```
-zerotts/
+extensions/zerotts/
 ├── plugin.json
 ├── icon.png
+├── plugin.zip          # sinh bởi scripts/build.py, đừng sửa tay
 ├── src/
 │   ├── tts.js          # tổng hợp 1 câu -> base64
 │   ├── voice.js        # trả danh sách giọng
 │   └── voice_list.js   # dữ liệu 8 giọng
-├── docker/
-│   ├── Dockerfile
-│   ├── docker-compose.yml   # zerotts + sidecar cloudflared
-│   ├── requirements.txt     # ghim gradio==6.27.0
-│   └── app.py               # nguyên bản HF Space, không vá
 └── test/
     └── harness.js      # chạy tts.js ngoài app để kiểm thử
 ```
+
+Backend (`Dockerfile`, `docker-compose.yml`, `app.py`) nằm ở `backend/` của root repo,
+dùng chung cho extension và app Android.
 
 ## Kiểm thử
 
@@ -251,7 +250,7 @@ Kết quả đo được, cùng một câu thử:
 | Docker local, 4 luồng | 17/17 pass | 4,2 s |
 | Docker qua tunnel | 17/17 pass | 5,9 s |
 
-Cả ba đều trả audio hợp lệ. Backend trong `docker/` trả MP3 (~28-46 KB mỗi câu);
+Cả ba đều trả audio hợp lệ. Backend trong `backend/` trả MP3 (~28-46 KB mỗi câu);
 HF Space mặc định vẫn trả WAV `RIFF` 48 kHz mono (~245 KB cùng câu đó).
 
 ## Vì sao MP3, không phải WAV
@@ -324,7 +323,7 @@ cho chính dòng đang lỗi, xác minh trùng khớp từng byte và xác minh 
 User-Agent Android — vẫn đứng.
 
 Chỗ đứng cố định theo **chỉ số đoạn**, bất kể văn bản, byte audio, độ dài, format hay
-sample rate. Toàn bộ quá trình đo và chứng cứ logcat nằm ở `docs/playback-stall.md`,
+sample rate. Toàn bộ quá trình đo và chứng cứ logcat nằm ở `docs/playback-stall.md` (root repo),
 viết để gửi cho tác giả vBook.
 
 ### Những gì từng bị quy kết nhầm
@@ -339,7 +338,7 @@ viết để gửi cho tác giả vBook.
 Hai lần đầu bác bỏ "clip ngắn" đều **không đáng tin**, và chỉ lộ ra khi đọc lại log
 theo `User-Agent`: một lần chạy trước khi có header `X-ZeroTTS-Ext` nên không chứng
 minh được máy đang chạy đúng bản extension, một lần lẫn với traffic của
-`test/shortlines.js` trên cùng container. Bài học đã đưa vào công cụ: `build.py` bắt
+`test/shortlines.js` trên cùng container. Bài học đã đưa vào công cụ: `scripts/build.py` bắt
 `EXT_VERSION` phải khớp `metadata.version`, và backend log kèm `ext=` với `ua=` ở mỗi
 request để không bao giờ đọc nhầm nguồn nữa.
 

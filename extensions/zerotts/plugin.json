@@ -40,6 +40,6 @@
     "preload_size": 3,
     "max_length": 500,
     "required_api_key": false,
-    "support_url": "https://github.com/justateaa/vbook-extensions/blob/main/zerotts/README.md"
+    "support_url": "https://github.com/justateaa/vbook-extensions/blob/main/extensions/zerotts/README.md"
   }
 }

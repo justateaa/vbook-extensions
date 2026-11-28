@@ -4,7 +4,7 @@
 # Docker Desktop chạy Linux trong VM nên số lõi thấy được không phản ánh
 # năng lực thật. Chạy: sh test/sweep.sh "2 3 4 6"
 set -e
-cd "$(dirname "$0")/../docker"
+cd "$(dirname "$0")/../../../backend"
 LEVELS="${1:-2 3 4 6}"
 TEXT='Trời vừa hửng sáng, hắn đã thu xếp hành lý rồi lặng lẽ rời khỏi thôn, không từ biệt một ai trong nhà.'
 
