@@ -31,7 +31,16 @@ object AudioShaper {
         }
     }
 
-    fun silence(rate: Int, ms: Int): ShortArray = ShortArray(rate * ms / 1000)
+    /**
+     * Khoảng lặng KHÔNG phải số 0 tuyệt đối: nhiễu ±16 (~-66 dBFS), tai không nghe
+     * ra. Tầng âm thanh của HyperOS theo dõi riêng luồng toàn-zero
+     * ("[audioTrackData][zero]", xem backend/app.py), và khoảng nghỉ toàn-zero giữa
+     * các câu nghe như không có: đọc một mạch dù PCM đã có đủ 450-500ms nghỉ.
+     */
+    fun silence(rate: Int, ms: Int): ShortArray {
+        val rnd = java.util.Random(ms.toLong())
+        return ShortArray(rate * ms / 1000) { (rnd.nextInt(33) - 16).toShort() }
+    }
 
     /** Nội suy tuyến tính; chỉ dùng khi backend trả sample rate khác 24 kHz. */
     fun resample(s: ShortArray, from: Int, to: Int): ShortArray {

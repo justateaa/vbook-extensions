@@ -14,16 +14,44 @@ object TextSegmenter {
     const val CHARS_PER_SEC = 15
     private const val FIRST_SEGMENT_CHARS = 110
 
-    private val sentenceEnd = Regex("(?<=[.!?…])\\s+")
+    // Cắt sau dấu kết câu, kể cả khi có ngoặc đóng ngay sau (`à?” Cậu`), nhưng không
+    // cắt khi chữ sau viết thường: `Anh… anh về` là ngập ngừng, `“Thật à?” cô hỏi`
+    // là một câu. Backend tự tách câu và đặt nghỉ bên trong một đoạn.
+    private val sentenceEnd = Regex("(?<=[.!?…][\"”’']?)\\s+(?!\\p{Ll})")
     private val commaSplit = Regex("(?<=,)\\s+")
     private const val ENDS = ".!?…,;:\"'”’)]}"
+    private const val TRAILING_QUOTES = "\"'”’)]} "
+
+    /**
+     * Khoảng nghỉ sau một đoạn kết thúc bằng dấu kết câu, null nếu đoạn bị cắt giữa
+     * câu. Khớp SENTENCE_PAUSE_SEC của backend: nghỉ 0,15-0,2s nghe như đọc một mạch.
+     */
+    fun sentencePauseMs(segment: String): Int? {
+        val t = segment.trimEnd { it in TRAILING_QUOTES }
+        return when {
+            t.endsWith("…") || t.endsWith("...") -> 500
+            t.endsWith(".") -> 450
+            t.endsWith("!") || t.endsWith("?") -> 500
+            else -> null
+        }
+    }
+
+    private val fullWidth = mapOf(
+        '！' to '!', '？' to '?', '。' to '.', '，' to ',', '、' to ',', '：' to ':', '；' to ';',
+        '（' to '(', '）' to ')', '「' to '"', '」' to '"', '『' to '"', '』' to '"',
+    )
+
+    private fun toAsciiPunct(text: String): String =
+        String(CharArray(text.length) { i -> fullWidth[text[i]] ?: text[i] })
 
     fun split(text: String, maxChunkSec: Int): List<String> {
         val maxChars = (maxChunkSec * CHARS_PER_SEC).coerceAtLeast(60)
 
         // Backend đổi xuống dòng thành dấu chấm nếu dòng chưa có dấu câu; làm
         // trước ở đây để lời thoại/tiêu đề ngắn không dính vào câu sau.
-        val prepared = text.replace("\r", "")
+        // Dấu toàn khổ (truyện dịch từ tiếng Trung) đổi về ASCII trước, nếu không thì
+        // không cắt câu và không nghỉ cuối đoạn được. Backend cũng đổi y như vậy.
+        val prepared = toAsciiPunct(text).replace("\r", "")
             .split('\n')
             .map { it.trim() }
             .filter { it.isNotEmpty() }
