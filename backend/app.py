@@ -101,6 +101,7 @@ MIN_CLIP_SEC = float(os.environ.get("ZEROTTS_MIN_SEC", "2.0"))
 # của máy. Google TTS chạy thông trên đúng máy đó và nó trả 24 kHz (MPEG-2
 # Layer III); ta trả 48 kHz (MPEG-1). Đó là khác biệt cấu trúc cuối cùng còn lại.
 MP3_RATE = int(os.environ.get("ZEROTTS_MP3_RATE", "24000"))
+LOG_TEXT = os.environ.get("ZEROTTS_LOG_TEXT", "0") == "1"
 
 # "mp3" hoặc "wav". WAV để đi vòng hẳn decoder phần cứng của máy: MP3 đã khớp
 # Google tới từng byte frame header mà điện thoại vẫn dừng, nên nếu WAV chạy
@@ -822,7 +823,9 @@ if __name__ == "__main__":
             return JSONResponse({"error": f"rate phải là một trong {sorted(STREAM_RATES)}"}, status_code=400)
         req_id = f"{time.time():.3f}"
         ua = (request.headers.get("user-agent") or "-")[:60]
-        print(f"[STR {req_id}] ext=v{request.headers.get('x-zerotts-ext', '-')} ua={ua!r} len={len(text)} text={text!r}", flush=True)
+        # Nội dung truyện chỉ vào log khi bật ZEROTTS_LOG_TEXT=1 (để tra lỗi đọc), và cắt ngắn.
+        shown = f" text={text[:80]!r}" if LOG_TEXT else ""
+        print(f"[STR {req_id}] ext=v{request.headers.get('x-zerotts-ext', '-')} ua={ua!r} len={len(text)}{shown}", flush=True)
         from starlette.concurrency import run_in_threadpool
 
         async def body():
