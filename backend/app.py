@@ -179,6 +179,16 @@ _ELLIPSIS_RE = re.compile(r"\.{3,}|…[.…]*")
 _HESITATION_RE = re.compile(r"…\s+(?=\w)")
 _DASH_RE = re.compile(r"\s*[—–]\s*")
 _END_IN_QUOTE_RE = re.compile(r"([.!?…])([\"'])")
+# Dấu toàn khổ hay gặp trong truyện dịch từ tiếng Trung. split_sentences chỉ biết
+# . ! ? …, còn clean_segment_punctuation đổi các dấu lạ thành dấu phẩy: cả câu
+# `Giáo sư！ A！ Ngài…？！` thành một hơi `Giáo sư, A, Ngài…chứ.`
+_FULLWIDTH = str.maketrans({"！": "!", "？": "?", "。": ".", "，": ",", "、": ",", "：": ":", "；": ";",
+                            "（": "(", "）": ")", "「": '"', "」": '"', "『": '"', "』": '"'})
+_MULTI_END_RE = re.compile(r"[?!]{2,}")
+_SPACE_BEFORE_END_RE = re.compile(r"\s+(?=[.!?,…])")
+# Dấu kết câu dính liền chữ sau (`sư!A!Ngài`): không có khoảng trắng thì
+# split_sentences không cắt. Dấu chấm chỉ tính khi chữ sau viết hoa (tránh `3.5`, `v.v`).
+_GLUED_END_RE = re.compile(r"([.!?…][\"']?)(?=[^\W\d_])")
 # "…" là một token riêng trong vocab của model, và model đọc nó có ngập ngừng (đã
 # nghe thử trên maichi, so với đổi thành dấu phẩy/chấm). Nhưng split_sentences cắt
 # câu sau nó, và clean_segment_punctuation đổi nó thành "," hoặc "." — nên trong
@@ -196,10 +206,20 @@ def _fix_punct(text: str) -> str:
       được tách ở đây (sau ? là ngoặc, không phải khoảng trắng) và ? bị đổi thành
       dấu phẩy, mất giọng hỏi.
     """
+    text = text.translate(_FULLWIDTH)
     text = text.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
     text = _ELLIPSIS_RE.sub("…", text.replace(_ELLIPSIS_MARK, ""))
+    # `chứ?!` -> `chứ?`: clean_segment_punctuation giữ dấu CUỐI nên `?!` mất giọng hỏi.
+    text = _MULTI_END_RE.sub(lambda m: "?" if "?" in m.group(0) else "!", text)
+    text = _SPACE_BEFORE_END_RE.sub("", text)
     text = _DASH_RE.sub(", ", text)
-    return _END_IN_QUOTE_RE.sub(r"\2\1", text)
+    text = _END_IN_QUOTE_RE.sub(r"\2\1", text)
+    return _GLUED_END_RE.sub(
+        lambda m: m.group(1) + " "
+        if m.group(1)[0] != "." or m.string[m.end()].isupper()
+        else m.group(0),
+        text,
+    )
 
 
 def _clean_keep_ellipsis(segment: str) -> str:
@@ -238,11 +258,18 @@ def _segments(
     return out
 
 
+def _pause(sec: float) -> np.ndarray:
+    """Khoảng nghỉ ở 48 kHz. Nhiễu ~-66 dBFS thay vì số 0 tuyệt đối, cùng lý do với
+    khoảng lặng ở synthesize(): máy xử lý riêng luồng toàn-zero."""
+    rng = np.random.default_rng(0)
+    return (rng.integers(-16, 17, size=int(sec * SAMPLE_RATE)) / 32767.0).astype(np.float32)
+
+
 def _join_with_pauses(chunks: list[np.ndarray], pauses: list[float]) -> np.ndarray:
     parts: list[np.ndarray] = []
     for i, c in enumerate(chunks):
         if i:
-            parts.append(np.zeros(int(pauses[i - 1] * SAMPLE_RATE), dtype=np.float32))
+            parts.append(_pause(pauses[i - 1]))
         parts.append(np.asarray(c, dtype=np.float32).reshape(-1))
     return np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
 
@@ -333,7 +360,7 @@ def synthesize(
 
     t0 = time.perf_counter()
     chunks = []
-    for i, (segment, _pause) in enumerate(segments):
+    for i, (segment, _gap_after) in enumerate(segments):
         progress((i, len(segments)), desc=f"Segment {i + 1}/{len(segments)}")
         chunks.append(
             tts.synthesize(
@@ -491,9 +518,9 @@ def synthesize_pcm_stream(params: dict, req_id: str):
     first = None
     samples = 0
     try:
-        for i, (segment, _pause) in enumerate(segments):
+        for i, (segment, _gap_after) in enumerate(segments):
             if i:
-                gap = dec(np.zeros(int(segments[i - 1][1] * SAMPLE_RATE), dtype=np.float32))
+                gap = dec(_pause(segments[i - 1][1]))
                 samples += len(gap)
                 yield _to_pcm16(gap)
             for chunk in tts.synthesize_stream(
@@ -795,7 +822,7 @@ if __name__ == "__main__":
             return JSONResponse({"error": f"rate phải là một trong {sorted(STREAM_RATES)}"}, status_code=400)
         req_id = f"{time.time():.3f}"
         ua = (request.headers.get("user-agent") or "-")[:60]
-        print(f"[STR {req_id}] ext=v{request.headers.get('x-zerotts-ext', '-')} ua={ua!r} len={len(text)}", flush=True)
+        print(f"[STR {req_id}] ext=v{request.headers.get('x-zerotts-ext', '-')} ua={ua!r} len={len(text)} text={text!r}", flush=True)
         from starlette.concurrency import run_in_threadpool
 
         async def body():

@@ -36,12 +36,22 @@ object TextSegmenter {
         }
     }
 
+    private val fullWidth = mapOf(
+        '！' to '!', '？' to '?', '。' to '.', '，' to ',', '、' to ',', '：' to ':', '；' to ';',
+        '（' to '(', '）' to ')', '「' to '"', '」' to '"', '『' to '"', '』' to '"',
+    )
+
+    private fun toAsciiPunct(text: String): String =
+        String(CharArray(text.length) { i -> fullWidth[text[i]] ?: text[i] })
+
     fun split(text: String, maxChunkSec: Int): List<String> {
         val maxChars = (maxChunkSec * CHARS_PER_SEC).coerceAtLeast(60)
 
         // Backend đổi xuống dòng thành dấu chấm nếu dòng chưa có dấu câu; làm
         // trước ở đây để lời thoại/tiêu đề ngắn không dính vào câu sau.
-        val prepared = text.replace("\r", "")
+        // Dấu toàn khổ (truyện dịch từ tiếng Trung) đổi về ASCII trước, nếu không thì
+        // không cắt câu và không nghỉ cuối đoạn được. Backend cũng đổi y như vậy.
+        val prepared = toAsciiPunct(text).replace("\r", "")
             .split('\n')
             .map { it.trim() }
             .filter { it.isNotEmpty() }
