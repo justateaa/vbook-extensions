@@ -44,8 +44,36 @@ class ZeroTtsService : TextToSpeechService() {
         const val ELLIPSIS_ONLY_MS = 900
         /** Phần đuôi chưa ghi, đủ để cắt im lặng cuối đoạn (model để lại ~80-100ms). */
         const val HOLD = RATE * 150 / 1000
-        /** Đệm trước lần ghi đầu của mỗi lần gọi, đổi ~0,3s độ trễ lấy độ mượt. */
-        const val PREBUFFER = RATE * 400 / 1000
+        /** Đệm tối thiểu trước lần ghi đầu của MỖI đoạn, hấp thụ dao động nhịp mẩu. */
+        const val PREBUFFER_MIN_MS = 400
+        /** Trần đệm: quá mức này thì thà vấp còn hơn bắt người nghe chờ. */
+        const val PREBUFFER_MAX_MS = 3000
+        /** Ước lượng độ dài audio theo số ký tự (đo: 92 ký tự ~5,5s, câu ngắn chậm hơn). */
+        const val MS_PER_CHAR = 65
+        /** Lệch quá mức này giữa đồng hồ phát và lượng đã ghi thì coi là đã cạn đệm. */
+        const val STALL_LOG_MS = 50
+    }
+
+    /**
+     * RTF (thời gian render / độ dài audio) đo được ở các đoạn gần nhất, giữ qua các
+     * lần gọi. Log máy cho thấy RTF dao động 0,6-1,5 tuỳ tải backend; khi > 1 mà đệm
+     * cố định 400ms thì AudioTrack cạn giữa câu, phát tiếp từ chỗ dở -> tiếng "bụp".
+     */
+    @Volatile private var rtfEma = 1.0
+    @Volatile private var rtfLast = 1.0
+
+    /**
+     * Đệm cần để đọc hết đoạn không cạn: bắt đầu phát ở thời điểm T thì cần
+     * T + a >= rtf * a với mọi vị trí a <= D, tức T >= (rtf - 1) * D; lượng audio đã có
+     * lúc đó là T / rtf = (1 - 1/rtf) * D.
+     */
+    private fun prebufferSamples(text: String): Int {
+        // +0,15: nhịp mẩu dao động quanh RTF trung bình. Mô phỏng với thời điểm nhận
+        // thật: RTF 0,9 mà chỉ đệm 400ms vẫn cạn 4 lần trong câu 12s; đệm ~800ms thì 0.
+        val rtf = maxOf(rtfEma, rtfLast) + 0.15
+        val estMs = text.length * MS_PER_CHAR
+        val needMs = PREBUFFER_MIN_MS + (maxOf(0.0, 1.0 - 1.0 / rtf) * estMs).toInt()
+        return RATE * needMs.coerceIn(PREBUFFER_MIN_MS, PREBUFFER_MAX_MS) / 1000
     }
 
     private val client = TtsClient(
@@ -115,6 +143,34 @@ class ZeroTtsService : TextToSpeechService() {
         )
         var bytesOut = 0L
         var firstAudioMs = -1L
+        // Đồng hồ phát ước lượng: audioAvailable() chặn khi hàng đợi của framework đầy,
+        // nên từ lần ghi đầu, thời gian thực ~ vị trí phát. Đồng hồ chạy vượt lượng đã
+        // ghi nghĩa là AudioTrack đã cạn (mỗi lần cạn giữa câu là một tiếng "bụp").
+        var playStartMs = -1L
+        var stallMs = 0L
+        var stalls = 0 // chỉ đếm lần cạn GIỮA đoạn, là lần nghe được
+        var curSeg = 0
+        /** Audio đã ghi mà chưa phát, theo đồng hồ trên (0 nếu chưa phát gì). */
+        fun leadMs(): Long =
+            if (playStartMs < 0) 0
+            else maxOf(0L, bytesOut / 2 * 1000 / RATE - (System.currentTimeMillis() - playStartMs - stallMs))
+        /** [midSegment]: false khi cạn ở đây chỉ kéo dài một khoảng lặng, không gây bụp. */
+        fun out(samples: ShortArray, what: String, midSegment: Boolean) {
+            val now = System.currentTimeMillis()
+            if (playStartMs < 0) {
+                playStartMs = now
+            } else {
+                val deficit = (now - playStartMs - stallMs) - bytesOut / 2 * 1000 / RATE
+                if (deficit > STALL_LOG_MS) {
+                    stallMs += deficit
+                    if (midSegment) {
+                        stalls++
+                        Diag.w("tts", "cạn đệm ~${deficit}ms trước $what ở đoạn $curSeg, ${bytesOut / 2 * 1000 / RATE}ms đã ghi")
+                    }
+                }
+            }
+            bytesOut += write(callback, samples)
+        }
         try {
             runBlocking {
                 current = coroutineContext[Job]
@@ -122,7 +178,7 @@ class ZeroTtsService : TextToSpeechService() {
                 // Trước đây câu như `“...”` cho 0 đoạn và trả về ngay: người nghe không thấy
                 // chỗ lặng nào, câu sau đọc dính vào câu trước.
                 if (segments.isEmpty() && (text.contains("...") || text.contains('…'))) {
-                    bytesOut += write(callback, AudioShaper.silence(RATE, ELLIPSIS_ONLY_MS))
+                    out(AudioShaper.silence(RATE, ELLIPSIS_ONLY_MS), "lặng", midSegment = false)
                 }
                 // Producer stream TỪNG đoạn một, nối tiếp, vào channel; luồng này ghi ra
                 // callback. audioAvailable() chặn theo tốc độ phát, còn producer chạy theo
@@ -142,41 +198,46 @@ class ZeroTtsService : TextToSpeechService() {
                 // biết đoạn đã hết. Trước đây giữ nguyên mẩu cuối, mà mẩu dài tới 16 khung
                 // (1,28s), nên player luôn thiếu đúng phần đệm cần nhất -> vấp khi RTF ~1.
                 var tail = ShortArray(0)
-                var segStart = true
-                var started = false
+                // Đoạn hiện tại đã ghi gì chưa. Đặt lại ở mỗi Ev.End: trước đây chỉ đoạn
+                // đầu của mỗi lần gọi được đệm, đoạn sau bắt đầu phát với ~0 đệm.
+                var segWritten = false
+                var segPrebuffer = prebufferSamples(segments.getOrElse(0) { "" })
                 for (ev in events) {
                     when (ev) {
                         is Ev.Chunk -> {
-                            if (segStart) {
-                                AudioShaper.fadeEdges(ev.samples, RATE, outMs = 0)
-                                segStart = false
-                            }
                             tail += ev.samples
-                            // Lần ghi đầu chờ đủ PREBUFFER_MS: model ra mẩu đầu rất sớm nhưng
-                            // nhịp các mẩu kế còn sát tốc độ phát, chút đệm này hấp thụ dao động.
+                            // Lần ghi đầu của đoạn chờ đủ đệm: model ra mẩu đầu rất sớm nhưng
+                            // nhịp các mẩu kế sát (hoặc chậm hơn) tốc độ phát.
                             val keep = HOLD
-                            val need = keep + if (started) 0 else PREBUFFER
+                            // Đoạn sau trong cùng lần gọi: khoảng nghỉ vừa ghi chưa phát hết cũng
+                            // là đệm, trừ đi để không cộng dồn thêm vào khoảng nghỉ giữa hai đoạn.
+                            val need = keep + if (segWritten) 0 else maxOf(0, segPrebuffer - (leadMs() * RATE / 1000).toInt())
                             if (tail.size > need) {
-                                if (!started) {
-                                    started = true
-                                    firstAudioMs = System.currentTimeMillis() - t0
+                                val chunk = tail.copyOfRange(0, tail.size - keep)
+                                // Đầu đoạn: lệch đồng hồ chỉ làm khoảng nghỉ trước đó dài ra, không gây bụp.
+                                val mid = segWritten
+                                if (!segWritten) {
+                                    // Vào dần trên phần đã gom, không trên mẩu mạng đầu
+                                    // (có thể chỉ vài mẫu, khi đó dốc 6ms bị cắt cụt).
+                                    AudioShaper.fadeEdges(chunk, RATE, outMs = 0)
+                                    segWritten = true
+                                    if (firstAudioMs < 0) firstAudioMs = System.currentTimeMillis() - t0
                                 }
-                                bytesOut += write(callback, tail.copyOfRange(0, tail.size - keep))
+                                out(chunk, "mẩu", midSegment = mid)
                                 tail = tail.copyOfRange(tail.size - keep, tail.size)
                             }
                         }
                         is Ev.End -> {
                             if (tail.isNotEmpty()) {
                                 val last = AudioShaper.trimTrailingSilence(tail, RATE)
-                                AudioShaper.fadeEdges(last, RATE, inMs = 0)
-                                if (!started) {
-                                    started = true
-                                    firstAudioMs = System.currentTimeMillis() - t0
-                                }
-                                bytesOut += write(callback, last)
+                                AudioShaper.fadeEdges(last, RATE, inMs = if (segWritten) 0 else 6)
+                                if (firstAudioMs < 0) firstAudioMs = System.currentTimeMillis() - t0
+                                out(last, "đuôi", midSegment = segWritten)
                             }
                             tail = ShortArray(0)
-                            segStart = true
+                            segWritten = false
+                            curSeg = ev.index + 1
+                            segPrebuffer = prebufferSamples(segments.getOrElse(ev.index + 1) { "" })
                             // Đoạn cuối cũng có đuôi im lặng: nếu hệ thống/app gọi cắt phần cuối
                             // lúc kết thúc phát thì nó ăn vào im lặng chứ không ăn vào chữ cuối.
                             // Hết câu thì nghỉ theo dấu câu. vBook gửi từng câu, nên đây chính là
@@ -187,13 +248,14 @@ class ZeroTtsService : TextToSpeechService() {
                             } else {
                                 maxOf(END_PAD_MS, sentencePause ?: 0)
                             }
-                            bytesOut += write(callback, AudioShaper.silence(RATE, pad))
+                            Diag.i("tts", "nghỉ ${pad}ms sau đoạn ${ev.index}")
+                            out(AudioShaper.silence(RATE, pad), "khoảng nghỉ", midSegment = false)
                         }
                     }
                 }
             }
             val rc = callback.done()
-            Diag.i("tts", "xong: ${bytesOut}B PCM (${bytesOut / 2 * 1000 / RATE}ms), tiếng đầu sau ${firstAudioMs}ms, tổng ${System.currentTimeMillis() - t0}ms, done()=$rc")
+            Diag.i("tts", "xong: ${bytesOut}B PCM (${bytesOut / 2 * 1000 / RATE}ms), tiếng đầu sau ${firstAudioMs}ms, cạn đệm giữa đoạn $stalls lần, đồng hồ lệch ${stallMs}ms, tổng ${System.currentTimeMillis() - t0}ms, done()=$rc")
         } catch (_: CancellationException) {
             Diag.i("tts", "bị dừng (onStop) sau ${System.currentTimeMillis() - t0}ms, đã gửi ${bytesOut}B")
         } catch (e: Exception) {
@@ -229,10 +291,18 @@ class ZeroTtsService : TextToSpeechService() {
                         sent += pcm.size
                         out.send(Ev.Chunk(pcm))
                     }
+                    val wallMs = System.currentTimeMillis() - t0
+                    val audioMs = sent * 1000 / RATE
+                    // Tính từ mẩu đầu: đệm chỉ phải bù nhịp ra mẩu sau đó, còn thời gian chờ
+                    // mẩu đầu nằm ngoài. Đoạn quá ngắn thì RTF đo được không đại diện.
+                    if (audioMs >= 1000 && firstMs >= 0) {
+                        rtfLast = (wallMs - firstMs).toDouble() / audioMs
+                        rtfEma = 0.7 * rtfEma + 0.3 * rtfLast
+                    }
                     Diag.i(
                         "tts",
                         "đoạn $index: ${text.length} ký tự, mẩu đầu sau ${firstMs}ms, " +
-                            "${sent * 1000 / RATE}ms audio trong ${System.currentTimeMillis() - t0}ms",
+                            "${audioMs}ms audio trong ${wallMs}ms (RTF ~${"%.2f".format(rtfEma)})",
                     )
                 } else {
                     out.send(Ev.Chunk(fetchWhole(text, s)))
